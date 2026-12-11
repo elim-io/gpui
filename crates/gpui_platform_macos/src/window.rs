@@ -1923,6 +1923,12 @@ impl PlatformWindow for MacWindow {
             .detach();
     }
 
+    fn presents_first_draw_on_open(&self) -> bool {
+        // The view's display link starts paused and resumes at the window's
+        // occlusion change: without this the first frame waits for it.
+        true
+    }
+
     fn is_active(&self) -> bool {
         self.0.lock().native_window().isKeyWindow()
     }

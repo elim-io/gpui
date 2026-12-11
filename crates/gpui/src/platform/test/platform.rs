@@ -49,6 +49,9 @@ pub(crate) struct TestPlatform {
     idle_sleep_prevention_count: Arc<AtomicUsize>,
     idle_sleep_prevention_delay: Cell<Duration>,
     idle_sleep_prevention_fails: Cell<bool>,
+    /// What the windows opened from now on answer to
+    /// `PlatformWindow::presents_first_draw_on_open`.
+    pub(crate) presents_first_draw_on_open: Cell<bool>,
     headless_renderer_factory:
         Option<Box<dyn Fn() -> anyhow::Result<Option<Box<dyn PlatformHeadlessRenderer>>>>>,
     weak: Weak<Self>,
@@ -219,6 +222,7 @@ impl TestPlatform {
             idle_sleep_prevention_count: Arc::new(AtomicUsize::new(0)),
             idle_sleep_prevention_delay: Cell::new(Duration::ZERO),
             idle_sleep_prevention_fails: Cell::new(false),
+            presents_first_draw_on_open: Cell::new(false),
             weak: weak.clone(),
             opened_url: Default::default(),
             opened_path: Default::default(),

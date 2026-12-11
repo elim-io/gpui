@@ -4429,7 +4429,7 @@ impl Window {
     }
 
     #[profiling::function]
-    fn present(&mut self) {
+    pub(crate) fn present(&mut self) {
         #[cfg(feature = "profiler")]
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
@@ -10265,6 +10265,50 @@ mod tests {
             test_window.frame_wake_count() > baseline || callback_ran.get(),
             "a frame request with pending next-frame callbacks must either run them or re-arm the frame source"
         );
+    }
+
+    /// On a platform that asks for it (macOS), `open_window` presents the
+    /// frame it draws for a window opened shown; a window opened hidden, and
+    /// every window elsewhere, keeps it for the first frame request. Either way
+    /// the first request leaves nothing unpresented.
+    #[gpui::test]
+    fn test_open_window_presents_its_first_draw_when_shown(cx: &mut TestAppContext) {
+        // Test mode draws during effect flushing, which would mark a frame
+        // unpresented again after open_window returns.
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        for (platform_asks, show) in [(true, true), (true, false), (false, true)] {
+            cx.test_platform()
+                .presents_first_draw_on_open
+                .set(platform_asks);
+            let window = cx
+                .app
+                .borrow_mut()
+                .open_window_sync(
+                    WindowOptions {
+                        show,
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| EmptyView),
+                )
+                .expect("open test window");
+            let unpresented = window
+                .update(cx, |_, window, _| window.needs_present.get())
+                .unwrap();
+            assert_eq!(
+                unpresented,
+                !(platform_asks && show),
+                "platform asks: {platform_asks}, show: {show}"
+            );
+            cx.test_window(window.into())
+                .simulate_frame_request(RequestFrameOptions::default());
+            let unpresented = window
+                .update(cx, |_, window, _| window.needs_present.get())
+                .unwrap();
+            assert!(
+                !unpresented,
+                "platform asks: {platform_asks}, show: {show}: the first frame request presents"
+            );
+        }
     }
 
     #[gpui::test]
