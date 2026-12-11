@@ -274,3 +274,36 @@ fn a_cached_view_keeps_its_nodes(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui::test]
+fn the_test_hooks_read_and_drive_the_tree(cx: &mut TestAppContext) {
+    let pressed = Rc::new(RefCell::new(Pressed::default()));
+    let (_, cx) = cx.add_window_view({
+        let pressed = pressed.clone();
+        |_, _| Controls { pressed }
+    });
+    cx.update(|window, _| assert!(window.a11y_tree().is_none(), "no client, no tree"));
+
+    cx.update(|window, _| window.a11y_force_active());
+    cx.run_until_parked();
+    let save = cx.update(|window, _| {
+        let tree = window.a11y_tree().expect("a frame drawn under a client");
+        tree.nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Save"))
+            .map(|(id, _)| *id)
+            .expect("the save node")
+    });
+    cx.update(|window, cx| {
+        window.a11y_perform(
+            ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: save,
+                data: None,
+            },
+            cx,
+        )
+    });
+    assert_eq!(pressed.borrow().save.len(), 1);
+}

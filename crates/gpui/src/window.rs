@@ -8082,6 +8082,30 @@ impl Window {
         self.a11y.debug_tree_json()
     }
 
+    /// Turns accessibility on for this window as a client's first read would,
+    /// with no platform adapter involved, and redraws: every later frame builds
+    /// the tree. For a window no client reads (a tree dump, a test on a real
+    /// platform); a test window has
+    /// [`VisualTestContext::simulate_accessibility_activation`](crate::VisualTestContext::simulate_accessibility_activation).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn a11y_force_active(&mut self) {
+        self.a11y.force_active();
+        self.refresh();
+    }
+
+    /// The last frame's whole accessibility tree, `None` before a frame was
+    /// drawn with accessibility active.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn a11y_tree(&self) -> Option<&accesskit::TreeUpdate> {
+        self.a11y.last_tree()
+    }
+
+    /// Performs an accessibility action as a client's request would.
+    #[cfg(all(any(test, feature = "test-support"), not(target_family = "wasm")))]
+    pub fn a11y_perform(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
+        self.handle_a11y_action(request, cx);
+    }
+
     /// Register a listener for an accessibility action on a specific node.
     /// The listener will be called when a screen reader requests the given
     /// action on the node identified by `node_id`.

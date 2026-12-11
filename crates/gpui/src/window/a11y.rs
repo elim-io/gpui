@@ -300,8 +300,15 @@ impl A11y {
         self.debug.to_json()
     }
 
+    /// Sets the active flag with no adapter, as a client's first read does:
+    /// every later frame builds the tree.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn force_active(&mut self) {
+        self.active_flag.store(true, Ordering::SeqCst);
+    }
+
     /// The last frame's whole tree, as sent to the adapter.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn last_tree(&self) -> Option<&TreeUpdate> {
         self.debug.last_tree_update()
     }
