@@ -2614,15 +2614,24 @@ impl PlatformWindow for MacWindow {
         };
         let action_handler = A11yActionHandler(callbacks.action);
 
-        let adapter = unsafe {
+        let mut adapter = unsafe {
             accesskit_macos::SubclassingAdapter::for_window(
                 lock.native_window as *mut c_void,
                 activation_handler,
                 action_handler,
             )
         };
+        // The adapter starts as not focused, and `windowDidBecomeKey` is its only
+        // other source: a window made key before its adapter existed (by its own
+        // opening) reported no focused node until it lost and regained key. Give
+        // it the window's state now, as `window_did_change_key_status` does.
+        let events = adapter.update_view_focus_state(native_views::gpui_view_is_focused(&lock));
 
         lock.accesskit_adapter = Some(adapter);
+        drop(lock);
+        if let Some(events) = events {
+            events.raise();
+        }
     }
 
     fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
