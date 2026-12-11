@@ -2549,7 +2549,7 @@ impl Window {
             move |active| {
                 handle
                     .update(&mut cx, |_, window, cx| {
-                        window.active.set(active);
+                        let changed = window.active.replace(active) != active;
                         if active && let Some(tabs) = window.platform_window.tabbed_windows() {
                             SystemWindowTabController::sync_tab_group(cx, tabs);
                         }
@@ -2561,7 +2561,11 @@ impl Window {
                             .retain(|callback| callback(window, cx));
 
                         window.bounds_changed(cx);
-                        window.refresh();
+                        // A window shown key draws its first frame active already, and
+                        // a repeated report changes nothing drawn: redraw only on a change.
+                        if changed {
+                            window.refresh();
+                        }
 
                         SystemWindowTabController::update_last_active(cx, window.handle.id);
                     })
@@ -2595,8 +2599,9 @@ impl Window {
             move |active| {
                 handle
                     .update(&mut cx, |_, window, _| {
-                        window.hovered.set(active);
-                        window.refresh();
+                        if window.hovered.replace(active) != active {
+                            window.refresh();
+                        }
                     })
                     .with_context(|| {
                         format!(
@@ -3490,17 +3495,27 @@ impl Window {
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
         let scale_factor = self.platform_window.scale_factor();
-        if self.scale_factor != scale_factor {
+        let scale_changed = self.scale_factor != scale_factor;
+        if scale_changed {
             self.scale_factor = scale_factor;
             if let Some(layout_engine) = self.layout_engine.as_mut() {
                 layout_engine.clear_layout_cache();
             }
         }
-        self.viewport_size = self.platform_window.content_size();
+        let viewport_size = self.platform_window.content_size();
+        let mouse_position = self.platform_window.mouse_position();
+        let changed = scale_changed
+            || viewport_size != self.viewport_size
+            || mouse_position != self.mouse_position;
+        self.viewport_size = viewport_size;
         cx.sync_window_update_display(self);
-        self.mouse_position = self.platform_window.mouse_position();
+        self.mouse_position = mouse_position;
 
-        self.refresh();
+        // A move that keeps the size, the scale and the pointer's place in the
+        // window (a title-bar drag, an activation) changes nothing drawn.
+        if changed {
+            self.refresh();
+        }
 
         self.bounds_observers
             .clone()
@@ -10265,6 +10280,66 @@ mod tests {
             test_window.frame_wake_count() > baseline || callback_ran.get(),
             "a frame request with pending next-frame callbacks must either run them or re-arm the frame source"
         );
+    }
+
+    struct CountsRenders(Rc<Cell<usize>>);
+
+    impl Render for CountsRenders {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.0.set(self.0.get() + 1);
+            div()
+        }
+    }
+
+    /// Activation, hover and bounds callbacks redraw the window only when the
+    /// state they report changed: a repeated report or a move within a display
+    /// draws nothing.
+    #[gpui::test]
+    fn test_platform_callbacks_redraw_only_on_change(cx: &mut TestAppContext) {
+        let renders = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let renders = renders.clone();
+            move |_, _| CountsRenders(renders)
+        });
+        let mut test_window = cx.test_window(window.into());
+        cx.run_until_parked();
+        let mut seen = renders.get();
+        assert!(seen >= 1, "the window draws once when it opens");
+        let mut redrew = || {
+            let now = renders.get();
+            let redrew = now != seen;
+            seen = now;
+            redrew
+        };
+
+        let active = window
+            .update(cx, |_, window, _| window.is_window_active())
+            .unwrap();
+        test_window.simulate_active_status_change(active);
+        assert!(!redrew(), "a repeated activation report must not redraw");
+        test_window.simulate_active_status_change(!active);
+        assert!(redrew(), "an activation change must redraw");
+        test_window.simulate_active_status_change(!active);
+        assert!(!redrew());
+
+        test_window.simulate_hover_status_change(true);
+        assert!(redrew(), "the pointer entering must redraw");
+        test_window.simulate_hover_status_change(true);
+        assert!(!redrew(), "a repeated hover report must not redraw");
+        test_window.simulate_hover_status_change(false);
+        assert!(redrew(), "the pointer leaving must redraw");
+
+        test_window.simulate_moved();
+        assert!(!redrew(), "a move that keeps the size must not redraw");
+        test_window.simulate_resize(size(px(640.), px(480.)));
+        assert!(redrew(), "a resize must redraw");
+        test_window.simulate_resize(size(px(640.), px(480.)));
+        assert!(
+            !redrew(),
+            "a resize report of the same size must not redraw"
+        );
+        test_window.simulate_scale_factor_change(3.);
+        assert!(redrew(), "a scale change must redraw");
     }
 
     #[gpui::test]
