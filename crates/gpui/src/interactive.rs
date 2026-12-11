@@ -535,6 +535,11 @@ pub struct ScrollEvent {
 
     /// The kind of input that produced this scroll.
     pub source: ScrollSource,
+
+    /// Where the event stands in a trackpad gesture and the momentum after it.
+    /// [`ScrollPhase::None`] for a wheel's notch, a device that reports no phases, and touch
+    /// pans (whose momentum GPUI makes itself, [`ScrollSource::Touch`]).
+    pub scroll_phase: ScrollPhase,
 }
 
 /// The former name of [`ScrollEvent`].
@@ -552,6 +557,47 @@ pub enum ScrollSource {
     /// A pan of a finger on a touchscreen, recognized by GPUI, including the
     /// momentum GPUI synthesizes after the finger lifts.
     Touch,
+}
+
+/// A scroll event's place in a trackpad gesture: the gesture's own phase while the fingers
+/// are down, then the momentum phase of the scrolling the system continues after they lift
+/// (AppKit's `phase` and `momentumPhase` together).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScrollPhase {
+    /// Not part of a gesture: a wheel's notch, or a device that reports no phases.
+    #[default]
+    None,
+    /// Fingers touched the trackpad and may start a gesture.
+    MayBegin,
+    /// A gesture began.
+    Began,
+    /// A gesture moved, or held still.
+    Changed,
+    /// The fingers lifted.
+    Ended,
+    /// The gesture was cancelled.
+    Cancelled,
+    /// The momentum after the fingers lifted began.
+    MomentumBegan,
+    /// The momentum moved.
+    Momentum,
+    /// The momentum ended, or was cancelled.
+    MomentumEnded,
+}
+
+impl ScrollPhase {
+    /// Whether the event is the momentum after a gesture.
+    pub fn is_momentum(self) -> bool {
+        matches!(
+            self,
+            ScrollPhase::MomentumBegan | ScrollPhase::Momentum | ScrollPhase::MomentumEnded
+        )
+    }
+
+    /// Whether the event belongs to a trackpad gesture or its momentum.
+    pub fn is_phased(self) -> bool {
+        self != ScrollPhase::None
+    }
 }
 
 impl Sealed for ScrollEvent {}

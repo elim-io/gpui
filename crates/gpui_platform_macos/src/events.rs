@@ -2,7 +2,7 @@ use gpui::{
     Capslock, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent,
     NavigationDirection, PinchEvent, Pixels, PlatformInput, PressureStage, ScrollDelta,
-    ScrollEvent, ScrollSource, TouchPhase, point, px,
+    ScrollEvent, ScrollPhase, ScrollSource, TouchPhase, point, px,
 };
 
 use crate::{
@@ -112,6 +112,30 @@ fn read_modifiers(native_event: &NSEvent) -> Modifiers {
         shift,
         platform: command,
         function,
+    }
+}
+
+/// A scroll event's place in a gesture from AppKit's two phases: the gesture's own while the
+/// fingers are down, then the momentum the system sends after they lift.
+fn scroll_phase(phase: NSEventPhase, momentum: NSEventPhase) -> ScrollPhase {
+    if phase == NSEventPhase::MayBegin {
+        ScrollPhase::MayBegin
+    } else if phase == NSEventPhase::Began {
+        ScrollPhase::Began
+    } else if phase == NSEventPhase::Ended {
+        ScrollPhase::Ended
+    } else if phase == NSEventPhase::Cancelled {
+        ScrollPhase::Cancelled
+    } else if phase == NSEventPhase::Changed || phase == NSEventPhase::Stationary {
+        ScrollPhase::Changed
+    } else if momentum == NSEventPhase::Began {
+        ScrollPhase::MomentumBegan
+    } else if momentum == NSEventPhase::Ended || momentum == NSEventPhase::Cancelled {
+        ScrollPhase::MomentumEnded
+    } else if momentum == NSEventPhase::Changed || momentum == NSEventPhase::Stationary {
+        ScrollPhase::Momentum
+    } else {
+        ScrollPhase::None
     }
 }
 
@@ -293,6 +317,7 @@ pub(crate) unsafe fn platform_input_from_native(
                     touch_phase: phase,
                     modifiers: read_modifiers(native_event),
                     source: ScrollSource::Pointer,
+                    scroll_phase: scroll_phase(native_event.phase(), native_event.momentumPhase()),
                 })
             }),
             NSEventType::LeftMouseDragged
@@ -576,4 +601,41 @@ fn chars_for_modified_key(code: CGKeyCode, modifiers: u32) -> String {
         let _: () = msg_send![keyboard, release];
     }
     String::from_utf16(&buffer[..buffer_size]).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scroll_phase;
+    use gpui::ScrollPhase;
+    use objc2_app_kit::NSEventPhase;
+
+    /// A gesture's own phase wins while the fingers are down; after they lift the momentum
+    /// phase tells the system's scrolling apart; a wheel's notch has neither.
+    #[test]
+    fn appkit_phases_map_to_a_scroll_phase() {
+        let none = NSEventPhase::empty();
+        let cases = [
+            (NSEventPhase::MayBegin, none, ScrollPhase::MayBegin),
+            (NSEventPhase::Began, none, ScrollPhase::Began),
+            (NSEventPhase::Changed, none, ScrollPhase::Changed),
+            (NSEventPhase::Stationary, none, ScrollPhase::Changed),
+            (NSEventPhase::Ended, none, ScrollPhase::Ended),
+            (NSEventPhase::Cancelled, none, ScrollPhase::Cancelled),
+            (none, NSEventPhase::Began, ScrollPhase::MomentumBegan),
+            (none, NSEventPhase::Changed, ScrollPhase::Momentum),
+            (none, NSEventPhase::Stationary, ScrollPhase::Momentum),
+            (none, NSEventPhase::Ended, ScrollPhase::MomentumEnded),
+            (none, NSEventPhase::Cancelled, ScrollPhase::MomentumEnded),
+            (none, none, ScrollPhase::None),
+        ];
+        for (phase, momentum, expected) in cases {
+            assert_eq!(
+                scroll_phase(phase, momentum),
+                expected,
+                "{phase:?} {momentum:?}"
+            );
+        }
+        assert!(ScrollPhase::Momentum.is_momentum() && !ScrollPhase::Changed.is_momentum());
+        assert!(ScrollPhase::Began.is_phased() && !ScrollPhase::None.is_phased());
+    }
 }

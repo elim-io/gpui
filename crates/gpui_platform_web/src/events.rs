@@ -679,6 +679,7 @@ impl WebWindowInner {
                 modifiers,
                 touch_phase: TouchPhase::Moved,
                 source: ScrollSource::Pointer,
+                scroll_phase: gpui::ScrollPhase::None,
             }));
         })
     }

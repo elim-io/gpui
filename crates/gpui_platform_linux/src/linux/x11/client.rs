@@ -2598,6 +2598,7 @@ fn make_scroll_wheel_event(
         modifiers,
         touch_phase: TouchPhase::default(),
         source: gpui::ScrollSource::Pointer,
+        scroll_phase: gpui::ScrollPhase::None,
     }
 }
 
