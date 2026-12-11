@@ -1924,7 +1924,16 @@ impl PlatformWindow for MacWindow {
     }
 
     fn is_active(&self) -> bool {
-        self.0.lock().native_window().isKeyWindow()
+        // A window made key while its app is still activating answers YES to
+        // isKeyWindow before the app is active. It is not active to a person
+        // until the app is, and reporting it active here made a new window
+        // draw active, then inactive, then active again.
+        let app_active = unsafe {
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let active: Bool = msg_send![app, isActive];
+            active.as_bool()
+        };
+        app_active && self.0.lock().native_window().isKeyWindow()
     }
 
     fn visibility(&self) -> WindowVisibility {
