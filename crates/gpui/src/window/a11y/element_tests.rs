@@ -341,3 +341,77 @@ fn a_removed_window_sends_its_root_alone(cx: &mut TestAppContext) {
         "the root keeps the window's title"
     );
 }
+
+fn has_save(tree: &accesskit::TreeUpdate) -> bool {
+    tree.nodes
+        .iter()
+        .any(|(_, node)| node.label() == Some("Save"))
+}
+
+fn first_read(cx: &mut TestAppContext, window: gpui::AnyWindowHandle) -> accesskit::TreeUpdate {
+    let test_window = cx.test_window(window);
+    test_window.simulate_accessibility_activation();
+    let tree = test_window.0.lock().a11y_activation_tree.clone();
+    tree.expect("the activation answers a tree")
+}
+
+#[gpui::test]
+fn a_window_opened_after_a_client_read_answers_its_first_read_whole(cx: &mut TestAppContext) {
+    let controls = |_: &mut Window, _: &mut Context<Controls>| Controls {
+        pressed: Rc::default(),
+    };
+
+    // The app's first read: no window built a tree, so the root alone; the
+    // next frame builds it.
+    let first = cx.add_window(controls);
+    cx.run_until_parked();
+    let tree = first_read(cx, first.into());
+    assert_eq!(
+        tree.nodes.len(),
+        1,
+        "nothing was built before a client asked"
+    );
+    cx.run_until_parked();
+    let sent = cx
+        .test_window(first.into())
+        .0
+        .lock()
+        .a11y_last_update
+        .clone();
+    assert!(
+        sent.is_some_and(|tree| has_save(&tree)),
+        "the next frame sends the tree"
+    );
+
+    // A window opened after it (a floating bar opened while a script reads the
+    // app): its first frame builds the tree and holds it for its first read,
+    // and sends nothing before.
+    let second = cx.add_window(controls);
+    cx.run_until_parked();
+    assert!(
+        cx.test_window(second.into())
+            .0
+            .lock()
+            .a11y_last_update
+            .is_none(),
+        "no update before the adapter asked"
+    );
+    let tree = first_read(cx, second.into());
+    assert!(
+        has_save(&tree),
+        "the first read of a later window holds its nodes"
+    );
+
+    // From then on its frames go to the adapter.
+    second
+        .update(cx, |_, window, _| window.refresh())
+        .expect("the second window");
+    cx.run_until_parked();
+    let sent = cx
+        .test_window(second.into())
+        .0
+        .lock()
+        .a11y_last_update
+        .clone();
+    assert!(sent.is_some_and(|tree| has_save(&tree)));
+}

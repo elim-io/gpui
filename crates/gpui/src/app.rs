@@ -1064,6 +1064,9 @@ pub struct App {
     /// Whether the app was created by [`Application::new_inaccessible`]. No
     /// accesskit APIs will be called when this flag is set.
     pub(crate) accessibility_force_disabled: bool,
+    /// A client has read a window of this app: a window opened later builds
+    /// its tree from its first frame (see `window::a11y::FirstRead`).
+    pub(crate) a11y_client_seen: Arc<std::sync::atomic::AtomicBool>,
     pending_updates: usize,
     quit_mode: QuitMode,
     quitting: bool,
@@ -1180,6 +1183,7 @@ impl App {
                 synced_animation_epoch,
                 power_mode,
                 accessibility_force_disabled: false,
+                a11y_client_seen: Arc::default(),
 
                 #[cfg(any(test, feature = "test-support", debug_assertions))]
                 name: None,

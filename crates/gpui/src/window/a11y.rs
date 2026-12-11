@@ -132,6 +132,49 @@ pub(crate) fn root_alone(window_title: Option<&SharedString>) -> TreeUpdate {
     }
 }
 
+/// A window's answer to its adapter's first request for the tree.
+///
+/// An adapter asks for a window's tree once, when a client first reads that
+/// window, and must be answered at once. A window that builds no tree until
+/// then answers with its root alone and sends the tree a frame later, so a
+/// client that reads once (a script looking a control up, an automation
+/// tool) finds the window empty. Once a client has read any window of the
+/// app, every window opened later builds its tree from its first frame and
+/// holds the last one until its adapter asks: the first read gets the window
+/// whole. The first window a client reads still answers its root alone.
+#[derive(Clone, Default)]
+pub(crate) struct FirstRead(Arc<parking_lot::Mutex<FirstReadState>>);
+
+#[derive(Default)]
+struct FirstReadState {
+    /// The adapter has asked for the tree.
+    asked: bool,
+    /// The last tree built before it asked.
+    held: Option<TreeUpdate>,
+}
+
+impl FirstRead {
+    /// The adapter's request: the tree held, else `root`. Updates go to the
+    /// adapter from now on.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn answer(&self, root: TreeUpdate) -> TreeUpdate {
+        let mut state = self.0.lock();
+        state.asked = true;
+        state.held.take().unwrap_or(root)
+    }
+
+    /// The update to send to the adapter, or none while it has not asked: an
+    /// adapter that has not asked drops an update, so it is held instead.
+    pub(crate) fn hold(&self, update: TreeUpdate) -> Option<TreeUpdate> {
+        let mut state = self.0.lock();
+        if state.asked {
+            return Some(update);
+        }
+        state.held = Some(update);
+        None
+    }
+}
+
 /// A listener for an accessibility action on a specific node.
 pub(crate) type A11yActionListener =
     Box<dyn FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static>;
@@ -162,6 +205,8 @@ pub(crate) struct A11y {
     /// At the end of the frame, we re-call [`Self::sync_active_flag`] to
     /// determine whether we should actually send the finished [`TreeUpdate`].
     active_this_frame: bool,
+    /// The adapter's first request, shared with its activation callback.
+    pub(crate) first_read: FirstRead,
     pub(crate) nodes: A11yNodeBuilder,
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
@@ -190,6 +235,7 @@ impl A11y {
             force_disabled,
             active_flag,
             active_this_frame: false,
+            first_read: FirstRead::default(),
             nodes: A11yNodeBuilder::new(),
             focus_ids: FxHashMap::default(),
             node_bounds: FxHashMap::default(),
@@ -200,6 +246,12 @@ impl A11y {
             #[cfg(debug_assertions)]
             view_type_names: FxHashMap::default(),
         }
+    }
+
+    /// Answers the adapter's first request through `first_read`.
+    pub(crate) fn with_first_read(mut self, first_read: FirstRead) -> Self {
+        self.first_read = first_read;
+        self
     }
 
     /// Logs (once per focus change) that the focused element is not exposed to

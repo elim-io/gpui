@@ -20,6 +20,8 @@ use std::{
 
 pub(crate) struct TestWindowState {
     a11y_callbacks: Option<crate::A11yCallbacks>,
+    /// The tree the window answered its last activation with.
+    pub(crate) a11y_activation_tree: Option<accesskit::TreeUpdate>,
     /// The last tree update the window sent to its adapter.
     pub(crate) a11y_last_update: Option<accesskit::TreeUpdate>,
     pub(crate) bounds: Bounds<Pixels>,
@@ -106,8 +108,10 @@ impl TestWindow {
     pub(crate) fn simulate_accessibility_activation(&self) {
         let callbacks = self.0.lock().a11y_callbacks.take();
         if let Some(callbacks) = callbacks {
-            (callbacks.activation)();
-            self.0.lock().a11y_callbacks = Some(callbacks);
+            let tree = (callbacks.activation)();
+            let mut state = self.0.lock();
+            state.a11y_callbacks = Some(callbacks);
+            state.a11y_activation_tree = tree;
         }
     }
 
@@ -127,6 +131,7 @@ impl TestWindow {
             .is_some_and(|platform| platform.presents_first_draw_on_open.get());
         Self(Rc::new(Mutex::new(TestWindowState {
             a11y_callbacks: None,
+            a11y_activation_tree: None,
             a11y_last_update: None,
             bounds: params.bounds,
             display,

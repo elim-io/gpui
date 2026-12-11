@@ -2042,7 +2042,10 @@ impl Window {
         }
 
         let accessibility_force_disabled = cx.accessibility_force_disabled;
-        let a11y_active_flag = Arc::new(AtomicBool::new(false));
+        // A window opened after a client read the app builds its tree from its
+        // first frame, for its adapter's first request (`a11y::FirstRead`).
+        let a11y_active_flag = Arc::new(AtomicBool::new(cx.a11y_client_seen.load(SeqCst)));
+        let a11y_first_read = a11y::FirstRead::default();
 
         #[cfg(not(target_family = "wasm"))]
         if !accessibility_force_disabled {
@@ -2055,8 +2058,11 @@ impl Window {
             platform_window.a11y_init(crate::A11yCallbacks {
                 activation: {
                     let active_flag = a11y_active_flag.clone();
+                    let client_seen = cx.a11y_client_seen.clone();
+                    let first_read = a11y_first_read.clone();
                     Box::new(move || {
                         log::info!("Accessibility activated");
+                        client_seen.store(true, SeqCst);
                         active_flag.store(true, SeqCst);
                         activation_sender
                             .send_blocking(())
@@ -2067,7 +2073,7 @@ impl Window {
                                 )
                             })
                             .log_err();
-                        Some(initial_tree.clone())
+                        Some(first_read.answer(initial_tree.clone()))
                     })
                 },
                 action: Box::new(move |request| {
@@ -2100,8 +2106,8 @@ impl Window {
             });
 
             // A11y can be activated at any time, and so we cannot compute a
-            // correct `TreeUpdate` on-demand. When this happens, we return a
-            // default empty `TreeUpdate`.
+            // correct `TreeUpdate` on-demand. When this happens, we return the
+            // tree held from the last frame, else the root alone.
             //
             // So we force a new frame, which will then send a correct `TreeUpdate`.
             let mut async_cx = cx.to_async();
@@ -2808,7 +2814,8 @@ impl Window {
                 a11y_active_flag,
                 accessibility_force_disabled,
                 initial_window_title,
-            ),
+            )
+            .with_first_read(a11y_first_read),
         })
     }
 
@@ -3050,8 +3057,9 @@ impl Window {
         // sent first, leaves the client no node to ask about.
         #[cfg(not(target_family = "wasm"))]
         if !self.removed && self.a11y.is_active() {
-            self.platform_window
-                .a11y_tree_update(self.a11y.root_alone());
+            if let Some(root) = self.a11y.first_read.hold(self.a11y.root_alone()) {
+                self.platform_window.a11y_tree_update(root);
+            }
         }
         self.removed = true;
     }
@@ -4602,7 +4610,9 @@ impl Window {
             // clear the builder state regardless
             let tree_update = self.a11y.end_frame(frame_info);
 
-            if should_send_a11y_update {
+            if should_send_a11y_update
+                && let Some(tree_update) = self.a11y.first_read.hold(tree_update)
+            {
                 log::debug!(
                     "Sending a11y tree update: {} nodes",
                     tree_update.nodes.len()
