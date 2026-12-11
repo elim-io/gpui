@@ -1347,6 +1347,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// afterwards changes arrive through [`Self::on_visibility_change`].
     fn visibility(&self) -> WindowVisibility;
     fn is_hovered(&self) -> bool;
+    /// Shows `style` at once when this is a floating window that is not key
+    /// and the pointer is over it, and returns whether it did. AppKit consults
+    /// cursor rects only for the active app's key window, so a panel that is
+    /// not key showed the arrow. Platforms without the distinction do nothing.
+    fn set_cursor_style_unfocused(&self, _style: CursorStyle) -> bool {
+        false
+    }
     fn background_appearance(&self) -> WindowBackgroundAppearance;
     fn set_title(&mut self, title: &str);
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);

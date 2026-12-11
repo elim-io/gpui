@@ -6565,14 +6565,17 @@ impl Window {
     }
 
     fn reset_cursor_style(&self, cx: &mut App) {
-        // Set the cursor only if we're the active window.
+        // A drag can start before the next paint records its cursor in the frame.
+        let style = cx
+            .active_drag_cursor_style()
+            .or_else(|| self.rendered_frame.cursor_style(self))
+            .unwrap_or(CursorStyle::Arrow);
+        // Set the cursor if we're the active window; a floating window that
+        // is not key sets its own while it is under the pointer.
         if self.is_window_hovered() {
-            // A drag can start before the next paint records its cursor in the frame.
-            let style = cx
-                .active_drag_cursor_style()
-                .or_else(|| self.rendered_frame.cursor_style(self))
-                .unwrap_or(CursorStyle::Arrow);
             cx.platform.set_cursor_style(style);
+        } else {
+            self.platform_window.set_cursor_style_unfocused(style);
         }
     }
 

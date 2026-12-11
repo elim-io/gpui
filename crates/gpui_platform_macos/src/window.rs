@@ -1924,6 +1924,44 @@ impl PlatformWindow for MacWindow {
         true
     }
 
+    fn set_cursor_style_unfocused(&self, style: CursorStyle) -> bool {
+        // SAFETY: gpui calls this on the main thread; the window lives while
+        // `self` does, and every message below is a plain AppKit one.
+        unsafe {
+            let window = {
+                let lock = self.0.lock();
+                if lock.native_window().isKeyWindow() {
+                    return false;
+                }
+                lock.native_window
+            };
+            let panel: Bool = msg_send![window, isKindOfClass: class!(NSPanel)];
+            if !panel.as_bool() {
+                return false;
+            }
+            // Only while this window is the one under the pointer.
+            let at: NSPoint = msg_send![class!(NSEvent), mouseLocation];
+            let under: NSInteger = msg_send![
+                class!(NSWindow),
+                windowNumberAtPoint: at,
+                belowWindowWithWindowNumber: 0 as NSInteger
+            ];
+            let own: NSInteger = msg_send![window, windowNumber];
+            if under != own {
+                return false;
+            }
+            self.0.lock().cursor_style = style;
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let app_active: Bool = msg_send![app, isActive];
+            if !app_active.as_bool() {
+                sets_cursor_in_background();
+            }
+            let cursor = native_cursor(style);
+            let _: () = msg_send![cursor, set];
+            true
+        }
+    }
+
     fn is_active(&self) -> bool {
         // A window made key while its app is still activating answers YES to
         // isKeyWindow before the app is active. It is not active to a person
@@ -2893,6 +2931,39 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
             }
         }
     }
+}
+
+/// Lets this process set the pointer while another app is active, as a
+/// floating panel's owner must: the window server's connection property
+/// `SetsCursorInBackground`, set once at the first such need. A private
+/// CoreGraphics call; an OS that drops it leaves the arrow over the panel.
+fn sets_cursor_in_background() {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn _CGSDefaultConnection() -> i32;
+        fn CGSSetConnectionProperty(
+            connection: i32,
+            target: i32,
+            key: core_foundation_sys::string::CFStringRef,
+            value: CFTypeRef,
+        ) -> i32;
+    }
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        use core_foundation::base::TCFType as _;
+        let key = core_foundation::string::CFString::from_static_string("SetsCursorInBackground");
+        // SAFETY: the default connection is this process's own; the key and
+        // the value live through the call.
+        unsafe {
+            let connection = _CGSDefaultConnection();
+            CGSSetConnectionProperty(
+                connection,
+                connection,
+                key.as_concrete_TypeRef(),
+                core_foundation_sys::number::kCFBooleanTrue as CFTypeRef,
+            );
+        }
+    });
 }
 
 /// A cursor AppKit has none of: the SF Symbol `name` in black over a white
