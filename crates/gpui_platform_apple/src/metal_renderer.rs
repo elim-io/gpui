@@ -196,7 +196,13 @@ impl MetalRenderer {
         // Support direct-to-display rendering if the window is not transparent
         // https://developer.apple.com/documentation/metal/managing-your-game-window-for-metal-in-macos
         layer.setOpaque(!transparent);
-        layer.setMaximumDrawableCount(3);
+        // A layer keeps every drawable it ever made for as long as it stands,
+        // and a burst of redraws (a scroll, a page change) makes a third: a
+        // whole frame (9.5 MB at 960 x 620 on a 2x display) held for the
+        // window's life. An interface redraws at the display's rate at most,
+        // so one frame on screen and one being drawn are enough. iOS keeps
+        // three.
+        layer.setMaximumDrawableCount(if cfg!(target_os = "macos") { 2 } else { 3 });
         // Allow texture reading for visual tests and UI automation screenshots
         // (captures without ScreenCaptureKit). Only debug builds pay the
         // presentation cost, even when `test-support` is compiled in.
