@@ -307,3 +307,37 @@ fn the_test_hooks_read_and_drive_the_tree(cx: &mut TestAppContext) {
     });
     assert_eq!(pressed.borrow().save.len(), 1);
 }
+
+#[gpui::test]
+fn a_removed_window_sends_its_root_alone(cx: &mut TestAppContext) {
+    let (_, cx) = controls(cx);
+    let window = cx.update(|window, _| window.window_handle());
+    cx.update(|window, _| {
+        window.set_window_title("Panel");
+        window.refresh();
+    });
+    cx.run_until_parked();
+    let sent = cx.test_window(window).0.lock().a11y_last_update.clone();
+    assert!(
+        sent.is_some_and(|tree| tree.nodes.len() > 1),
+        "a frame under a client sends the window's nodes"
+    );
+
+    let test_window = cx.test_window(window);
+    cx.update(|window, _| window.remove_window());
+    let sent = test_window
+        .0
+        .lock()
+        .a11y_last_update
+        .clone()
+        .expect("an update at the close");
+    assert_eq!(sent.nodes.len(), 1, "no node of the closed window is left");
+    let (id, root) = &sent.nodes[0];
+    assert_eq!(*id, sent.focus);
+    assert_eq!(root.role(), Role::Window);
+    assert_eq!(
+        root.label(),
+        Some("Panel"),
+        "the root keeps the window's title"
+    );
+}

@@ -20,6 +20,8 @@ use std::{
 
 pub(crate) struct TestWindowState {
     a11y_callbacks: Option<crate::A11yCallbacks>,
+    /// The last tree update the window sent to its adapter.
+    pub(crate) a11y_last_update: Option<accesskit::TreeUpdate>,
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
@@ -125,6 +127,7 @@ impl TestWindow {
             .is_some_and(|platform| platform.presents_first_draw_on_open.get());
         Self(Rc::new(Mutex::new(TestWindowState {
             a11y_callbacks: None,
+            a11y_last_update: None,
             bounds: params.bounds,
             display,
             platform,
@@ -425,6 +428,10 @@ impl TestWindow {
 impl PlatformWindow for TestWindow {
     fn a11y_init(&self, callbacks: crate::A11yCallbacks) {
         self.0.lock().a11y_callbacks = Some(callbacks);
+    }
+
+    fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
+        self.0.lock().a11y_last_update = Some(tree_update);
     }
 
     fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
