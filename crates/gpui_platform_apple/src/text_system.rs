@@ -11,7 +11,7 @@ use core_graphics::{
     base::{CGFloat, CGGlyph, kCGImageAlphaPremultipliedLast},
     color_space::CGColorSpace,
     context::{CGContext, CGTextDrawingMode},
-    geometry::CGPoint,
+    geometry::{CGAffineTransform, CGPoint},
 };
 use core_text::{
     font::CTFont,
@@ -59,6 +59,10 @@ use crate::open_type::apply_features_and_fallbacks;
 #[allow(non_upper_case_globals)]
 const kCGImageAlphaOnly: u32 = 7;
 
+/// The slant of a synthesized oblique, x per unit of y: 12 degrees, as
+/// FreeType's `FT_GlyphSlot_Oblique`.
+const OBLIQUE_SKEW: f32 = 0.2126;
+
 /// Apple text system using CoreText for font shaping.
 pub struct AppleTextSystem(RwLock<AppleTextSystemState>);
 
@@ -87,6 +91,10 @@ struct AppleTextSystemState {
     /// CoreText rebuilds its glyph advance cache for every new `CTFont`, so `layout_line`
     /// keeps the fonts it sets instead of making a fresh one for each run of each line.
     sized_fonts: FxHashMap<(FontId, u32), CTFont>,
+    /// An upright face asked for in italic or oblique by a family with no
+    /// slanted face -> a second id of the same face whose glyphs are drawn
+    /// slanted.
+    oblique_ids: FxHashMap<FontId, FontId>,
 }
 
 /// Font sizes can animate, so the cache is cleared rather than left to grow.
@@ -104,6 +112,7 @@ impl AppleTextSystem {
             has_color_glyphs: Vec::new(),
             tab_paragraph_styles: FxHashMap::default(),
             sized_fonts: FxHashMap::default(),
+            oblique_ids: FxHashMap::default(),
         }))
     }
 }
@@ -168,7 +177,14 @@ impl PlatformTextSystem for AppleTextSystem {
                 },
             )?;
 
-            let font_id = candidates[ix];
+            let mut font_id = candidates[ix];
+            // CoreText draws glyphs by id upright, so a family without a slanted
+            // face would show italic text upright.
+            if font.style != FontStyle::Normal
+                && lock.fonts[font_id.0].properties().style == FontkitStyle::Normal
+            {
+                font_id = lock.oblique_id(font_id);
+            }
             lock.font_selections.insert(font.clone(), font_id);
             Ok(font_id)
         }
@@ -384,6 +400,26 @@ impl AppleTextSystemState {
         Ok(font_ids)
     }
 
+    /// The slanted twin of an upright face, made once: the same font under a
+    /// new id, which shapes as the upright one and rasterizes skewed by
+    /// `OBLIQUE_SKEW`. It is not registered by PostScript name, so a run that
+    /// CoreText hands back in this face maps to it only through `layout_line`.
+    fn oblique_id(&mut self, upright: FontId) -> FontId {
+        if let Some(id) = self.oblique_ids.get(&upright) {
+            return *id;
+        }
+        let id = FontId(self.fonts.len());
+        let font = self.fonts[upright.0].clone();
+        self.has_color_glyphs.push(self.has_color_glyphs[upright.0]);
+        self.fonts.push(font);
+        self.oblique_ids.insert(upright, id);
+        id
+    }
+
+    fn is_oblique(&self, font_id: FontId) -> bool {
+        self.oblique_ids.values().any(|id| *id == font_id)
+    }
+
     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
         Ok(size_from_vector2f(
             self.fonts[font_id.0].advance(glyph_id.0)?,
@@ -419,7 +455,11 @@ impl AppleTextSystemState {
 
     fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
         let font = &self.fonts[params.font_id.0];
-        let scale = Transform2F::from_scale(params.scale_factor);
+        let mut scale = Transform2F::from_scale(params.scale_factor);
+        if self.is_oblique(params.font_id) {
+            // font-kit measures with y down: a point above the baseline moves right.
+            scale = scale * Transform2F::row_major(1., -OBLIQUE_SKEW, 0., 1., 0., 0.);
+        }
         let bounds: Bounds<DevicePixels> = bounds_from_rect_i(font.raster_bounds(
             params.glyph_id.0,
             params.font_size.into(),
@@ -486,6 +526,16 @@ impl AppleTextSystemState {
                 params.scale_factor as CGFloat,
                 params.scale_factor as CGFloat,
             );
+            if self.is_oblique(params.font_id) {
+                cx.concat_ctm(CGAffineTransform::new(
+                    1.,
+                    0.,
+                    OBLIQUE_SKEW as CGFloat,
+                    1.,
+                    0.,
+                    0.,
+                ));
+            }
 
             let subpixel_shift = params
                 .subpixel_variant
@@ -548,6 +598,9 @@ impl AppleTextSystemState {
         let mut string = CFMutableAttributedString::new();
         let mut max_ascent = 0.0f32;
         let mut max_descent = 0.0f32;
+        // The UTF-16 ranges set in a synthesized oblique: CoreText hands their
+        // runs back in the upright face.
+        let mut oblique_runs = SmallVec::<[(usize, usize, FontId); 2]>::new();
 
         {
             let mut text = text;
@@ -568,6 +621,9 @@ impl AppleTextSystemState {
 
                 let length = utf16_end - utf16_start;
                 let cf_range = CFRange::init(utf16_start, length);
+                if length > 0 && self.is_oblique(run.font_id) {
+                    oblique_runs.push((utf16_start as usize, utf16_end as usize, run.font_id));
+                }
                 let font = &self.fonts[run.font_id.0];
 
                 let font_metrics = font.metrics();
@@ -652,7 +708,21 @@ impl AppleTextSystemState {
                     .downcast::<CTFont>()
                     .unwrap()
             };
-            let font_id = self.id_for_native_font(font);
+            let first_index = run.string_indices().first().map(|ix| *ix as usize);
+            let oblique = first_index.and_then(|ix| {
+                let postscript_name = font.postscript_name();
+                oblique_runs
+                    .iter()
+                    .find(|(start, end, id)| {
+                        (*start..*end).contains(&ix)
+                            && self.fonts[id.0].postscript_name().as_ref() == Some(&postscript_name)
+                    })
+                    .map(|(_, _, id)| *id)
+            });
+            let font_id = match oblique {
+                Some(id) => id,
+                None => self.id_for_native_font(font),
+            };
 
             let glyphs = match runs.last_mut() {
                 Some(run) if run.font_id == font_id => &mut run.glyphs,
@@ -971,6 +1041,91 @@ mod tests {
             names
         };
         assert_eq!(names(&first), names(&second));
+    }
+
+    /// A family with no slanted face asked for in italic gets a second id of
+    /// the same face that shapes as the upright one, and a line set in it
+    /// comes back in that id; a family with a slanted face keeps its own.
+    #[test]
+    fn an_italic_of_a_family_without_one_is_synthesized() {
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+            ))])
+            .unwrap();
+        let upright = fonts.font_id(&font("Lilex")).unwrap();
+        let italic = gpui::Font {
+            style: gpui::FontStyle::Italic,
+            ..font("Lilex")
+        };
+        let oblique = fonts.font_id(&italic).unwrap();
+        assert_ne!(upright, oblique);
+        assert_eq!(fonts.font_id(&italic).unwrap(), oblique, "made once");
+        assert_eq!(
+            fonts
+                .font_id(&gpui::Font {
+                    style: gpui::FontStyle::Oblique,
+                    ..font("Lilex")
+                })
+                .unwrap(),
+            oblique
+        );
+        let m = fonts.glyph_for_char(upright, 'm').unwrap();
+        assert_eq!(fonts.glyph_for_char(oblique, 'm'), Some(m));
+        assert_eq!(
+            fonts.advance(upright, m).unwrap(),
+            fonts.advance(oblique, m).unwrap()
+        );
+
+        let layout = fonts.layout_line(
+            "upright italic",
+            px(16.),
+            &[
+                FontRun {
+                    font_id: upright,
+                    len: 8,
+                },
+                FontRun {
+                    font_id: oblique,
+                    len: 6,
+                },
+            ],
+        );
+        let run_of = |index: usize| {
+            layout
+                .runs
+                .iter()
+                .find(|run| run.glyphs.iter().any(|glyph| glyph.index == index))
+                .map(|run| run.font_id)
+        };
+        assert_eq!(run_of(0), Some(upright));
+        assert_eq!(run_of(8), Some(oblique));
+
+        let params = |font_id| gpui::RenderGlyphParams {
+            font_id,
+            glyph_id: fonts.glyph_for_char(font_id, 'l').unwrap(),
+            font_size: px(32.),
+            subpixel_variant: Default::default(),
+            scale_factor: 2.,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let upright_bounds = fonts.glyph_raster_bounds(&params(upright)).unwrap();
+        let oblique_bounds = fonts.glyph_raster_bounds(&params(oblique)).unwrap();
+        assert!(
+            oblique_bounds.size.width > upright_bounds.size.width,
+            "a slanted l is wider: {oblique_bounds:?} against {upright_bounds:?}"
+        );
+
+        let helvetica_oblique = fonts
+            .font_id(&gpui::Font {
+                style: gpui::FontStyle::Italic,
+                ..font("Helvetica")
+            })
+            .unwrap();
+        assert!(!fonts.0.read().is_oblique(helvetica_oblique));
     }
 
     const LEAK_PROBE_FAMILIES: [&str; 4] = ["Helvetica", "Times", "Courier", "Menlo"];
