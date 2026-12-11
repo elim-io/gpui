@@ -4405,7 +4405,10 @@ impl Window {
     }
 
     /// Presents the most recently drawn frame if it hasn't been presented yet.
-    #[cfg(all(test, feature = "profiler"))]
+    ///
+    /// An app that drew a change calls this to put it on screen before slow
+    /// work on the main thread (opening a device, a synchronous file call),
+    /// which would otherwise hold the frame until the work is done.
     pub fn present_if_needed(&mut self) {
         if self.needs_present.get() {
             self.present();
