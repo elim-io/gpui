@@ -418,6 +418,10 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
         let mut decl = ClassBuilder::new(name, superclass).unwrap();
         decl.add_ivar::<*mut c_void>(WINDOW_STATE_IVAR);
         decl.add_method(sel!(dealloc), dealloc_window as extern "C" fn(_, Sel));
+        decl.add_method(
+            sel!(accessibilityFocusedUIElement),
+            accessibility_focused_ui_element as extern "C" fn(_, Sel) -> *mut AnyObject,
+        );
         native_views::add_window_methods(&mut decl);
 
         decl.add_method(
@@ -718,6 +722,9 @@ struct MacWindowState {
     activated_least_once: bool,
     closed: Arc<AtomicBool>,
     accesskit_adapter: Option<accesskit_macos::SubclassingAdapter>,
+    /// The adapter gave a client the window's tree: from then on the window's
+    /// focused element is the tree's focused node.
+    a11y_active: Arc<AtomicBool>,
     // The parent window if this window is a sheet (Dialog kind)
     sheet_parent: Option<*mut AnyObject>,
     native_views: native_views::NativeViews,
@@ -1238,6 +1245,7 @@ impl MacWindow {
                     activated_least_once: false,
                     closed: Arc::new(AtomicBool::new(false)),
                     accesskit_adapter: None,
+                    a11y_active: Arc::new(AtomicBool::new(false)),
                     sheet_parent: None,
                     native_views: native_views::NativeViews::default(),
                 })
@@ -2611,6 +2619,7 @@ impl PlatformWindow for MacWindow {
 
         let activation_handler = A11yActivationHandler {
             callback: callbacks.activation,
+            active: lock.a11y_active.clone(),
         };
         let action_handler = A11yActionHandler(callbacks.action);
 
@@ -2644,11 +2653,17 @@ impl PlatformWindow for MacWindow {
 
 struct A11yActivationHandler {
     callback: Box<dyn Fn() -> Option<accesskit::TreeUpdate> + Send + 'static>,
+    /// Set once a client has the tree (`MacWindowState::a11y_active`).
+    active: Arc<AtomicBool>,
 }
 
 impl accesskit::ActivationHandler for A11yActivationHandler {
     fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
-        (self.callback)()
+        let tree = (self.callback)();
+        if tree.is_some() {
+            self.active.store(true, Ordering::Release);
+        }
+        tree
     }
 }
 
@@ -2751,6 +2766,37 @@ unsafe fn get_window_state(object: &AnyObject) -> Rc<Mutex<MacWindowState>> {
 ///
 /// AppKit can call methods it defines on a window, unlike the delegate methods
 /// GPUI adds, while the window is still being initialized or deallocated.
+/// The window's focused accessibility element. AppKit asks the key window,
+/// not its first responder, and answers with the window itself, so a client
+/// never saw the control that holds the keyboard. Once a client has the
+/// window's tree, the content view answers (its AccessKit adapter: the tree's
+/// focused node). Before that, and while the tree's focus is the root, the
+/// window answers as AppKit does: AccessKit's answer builds the tree, so a
+/// focus question alone must not reach it.
+extern "C" fn accessibility_focused_ui_element(this: &AnyObject, _: Sel) -> *mut AnyObject {
+    // SAFETY: `this` is a live GPUI window; its state ivar is null or a live state.
+    unsafe {
+        let active = window_state_if_set(this).is_some_and(|state| {
+            state
+                .try_lock()
+                .is_some_and(|lock| lock.a11y_active.load(Ordering::Acquire))
+        });
+        if active {
+            let view: *mut AnyObject = msg_send![this, contentView];
+            if !view.is_null() {
+                let focused: *mut AnyObject = msg_send![view, accessibilityFocusedUIElement];
+                if !focused.is_null() {
+                    return focused;
+                }
+            }
+        }
+        msg_send![
+            super(this, native_views::window_superclass(this)),
+            accessibilityFocusedUIElement
+        ]
+    }
+}
+
 unsafe fn window_state_if_set(object: &AnyObject) -> Option<Rc<Mutex<MacWindowState>>> {
     unsafe {
         let raw = *object
