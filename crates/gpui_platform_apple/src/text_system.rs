@@ -3,6 +3,7 @@ use core_foundation::{
     array::{CFArray, CFArrayRef},
     attributed_string::CFMutableAttributedString,
     base::{CFRange, CFType, TCFType},
+    dictionary::CFDictionary,
     number::CFNumber,
     string::CFString,
 };
@@ -28,7 +29,6 @@ use font_kit::{
     hinting::HintingOptions,
     metrics::Metrics,
     properties::{Style as FontkitStyle, Weight as FontkitWeight},
-    source::SystemSource,
     sources::mem::MemSource,
 };
 use gpui::{
@@ -78,7 +78,6 @@ unsafe impl Sync for TabParagraphStyle {}
 
 struct AppleTextSystemState {
     memory_source: MemSource,
-    system_source: SystemSource,
     fonts: Vec<FontKitFont>,
     font_selections: FxHashMap<Font, FontId>,
     font_ids_by_postscript_name: FxHashMap<String, FontId>,
@@ -98,7 +97,6 @@ impl AppleTextSystem {
     pub fn new() -> Self {
         Self(RwLock::new(AppleTextSystemState {
             memory_source: MemSource::empty(),
-            system_source: SystemSource::new(),
             fonts: Vec::new(),
             font_selections: FxHashMap::default(),
             font_ids_by_postscript_name: FxHashMap::default(),
@@ -124,26 +122,7 @@ impl PlatformTextSystem for AppleTextSystem {
     fn all_font_names(&self) -> Vec<String> {
         let mut names = Vec::new();
         let collection = core_text::font_collection::create_for_all_families();
-        // NOTE: We intentionally avoid using `collection.get_descriptors()` here because
-        // it has a memory leak bug in core-text v21.0.0. The upstream code uses
-        // `wrap_under_get_rule` but `CTFontCollectionCreateMatchingFontDescriptors`
-        // follows the Create Rule (caller owns the result), so it should use
-        // `wrap_under_create_rule`. We call the function directly with correct memory management.
-        unsafe extern "C" {
-            fn CTFontCollectionCreateMatchingFontDescriptors(
-                collection: CTFontCollectionRef,
-            ) -> CFArrayRef;
-        }
-        let descriptors: Option<CFArray<CTFontDescriptor>> = unsafe {
-            let array_ref =
-                CTFontCollectionCreateMatchingFontDescriptors(collection.as_concrete_TypeRef());
-            if array_ref.is_null() {
-                None
-            } else {
-                Some(CFArray::wrap_under_create_rule(array_ref))
-            }
-        };
-        let Some(descriptors) = descriptors else {
+        let Some(descriptors) = matching_descriptors(collection.as_concrete_TypeRef()) else {
             return names;
         };
         for descriptor in descriptors.into_iter() {
@@ -307,11 +286,11 @@ impl AppleTextSystemState {
 
         let mut font_ids = SmallVec::new();
         let mut postscript_names_seen = FxHashSet::default();
-        let family = self
-            .memory_source
-            .select_family_by_name(name)
-            .or_else(|_| self.system_source.select_family_by_name(name))?;
-        for font in family.fonts() {
+        let fonts = match self.memory_source.select_family_by_name(name) {
+            Ok(family) => family.fonts().to_vec(),
+            Err(_) => system_family(name).ok_or_else(|| anyhow!("no font family {name:?}"))?,
+        };
+        for font in &fonts {
             let mut font = font.load()?;
 
             apply_features_and_fallbacks(&mut font, features, fallbacks)?;
@@ -749,6 +728,51 @@ impl<'a> StringIndexConverter<'a> {
     }
 }
 
+/// The descriptors of the fonts in `collection`, held under the Create rule.
+///
+/// core-text 21's `CTFontCollection::get_descriptors` wraps the array that
+/// `CTFontCollectionCreateMatchingFontDescriptors` returns under the Get rule,
+/// although the caller owns it, so every call leaks one array. font-kit's
+/// `SystemSource::select_family_by_name` goes through it, so this module calls
+/// the function directly instead. `None`: no font matches.
+fn matching_descriptors(collection: CTFontCollectionRef) -> Option<CFArray<CTFontDescriptor>> {
+    unsafe extern "C" {
+        fn CTFontCollectionCreateMatchingFontDescriptors(
+            collection: CTFontCollectionRef,
+        ) -> CFArrayRef;
+    }
+    // SAFETY: `collection` is a live CTFontCollection; the returned array is
+    // owned by the caller (Create rule) or null.
+    unsafe {
+        let array = CTFontCollectionCreateMatchingFontDescriptors(collection);
+        (!array.is_null()).then(|| CFArray::wrap_under_create_rule(array))
+    }
+}
+
+/// The system's fonts of the family `name`, found as font-kit's
+/// `SystemSource::select_family_by_name` finds them but without its leak (see
+/// [`matching_descriptors`]). `None`: the system has no such family.
+fn system_family(name: &str) -> Option<Vec<Handle>> {
+    let attributes: CFDictionary<CFString, CFType> = CFDictionary::from_CFType_pairs(&[(
+        CFString::new("NSFontFamilyAttribute"),
+        CFString::new(name).as_CFType(),
+    )]);
+    let descriptor = core_text::font_descriptor::new_from_attributes(&attributes);
+    let collection =
+        core_text::font_collection::new_from_descriptors(&CFArray::from_CFTypes(&[descriptor]));
+    let descriptors = matching_descriptors(collection.as_concrete_TypeRef())?;
+    let fonts: Vec<Handle> = descriptors
+        .iter()
+        .map(|descriptor| {
+            let native = core_text::font::new_from_descriptor(&descriptor, 16.);
+            // SAFETY: the font is used through its native CTFont only, as
+            // font-kit's own system source does.
+            Handle::from_native(&unsafe { FontKitFont::from_core_text_font_no_path(native) })
+        })
+        .collect();
+    (!fonts.is_empty()).then_some(fonts)
+}
+
 fn has_color_glyphs(font: &FontKitFont) -> bool {
     const fn tag(bytes: &[u8; 4]) -> u32 {
         u32::from_be_bytes(*bytes)
@@ -895,6 +919,81 @@ mod tests {
         let state = fonts.0.read();
         assert!(!state.is_emoji(monochrome_id));
         assert!(state.is_emoji(color_id));
+    }
+
+    /// A system family loads its faces without font-kit's system source; a
+    /// family the system lacks is an error, not an empty family.
+    #[test]
+    fn a_system_family_loads_its_faces() {
+        let faces = super::system_family("Helvetica").expect("Helvetica is a system family");
+        assert!(faces.len() >= 4, "Helvetica's faces: {}", faces.len());
+        assert!(super::system_family("No Such Family 1092").is_none());
+
+        let fonts = AppleTextSystem::new();
+        let regular = fonts.font_id(&font("Helvetica")).unwrap();
+        let bold = fonts
+            .font_id(&gpui::Font {
+                weight: gpui::FontWeight::BOLD,
+                ..font("Helvetica")
+            })
+            .unwrap();
+        assert_ne!(regular, bold);
+        assert!(fonts.font_id(&font("No Such Family 1092")).is_err());
+    }
+
+    /// Each load of a system family keeps its faces once, by PostScript name,
+    /// and a second load under other features gets the faces again.
+    #[test]
+    fn a_system_family_load_dedups_within_the_call_only() {
+        let fonts = AppleTextSystem::new();
+        let first = fonts
+            .0
+            .write()
+            .load_family("Helvetica", &FontFeatures::default(), None)
+            .unwrap();
+        let second = fonts
+            .0
+            .write()
+            .load_family("Helvetica", &FontFeatures::disable_ligatures(), None)
+            .unwrap();
+        assert_eq!(first.len(), second.len());
+        assert!(!first.is_empty());
+        let state = fonts.0.read();
+        let names = |ids: &[FontId]| {
+            let mut names: Vec<_> = ids
+                .iter()
+                .map(|id| state.fonts[id.0].postscript_name().unwrap())
+                .collect();
+            let len = names.len();
+            names.sort();
+            names.dedup();
+            assert_eq!(names.len(), len, "a face twice in one load: {names:?}");
+            names
+        };
+        assert_eq!(names(&first), names(&second));
+    }
+
+    const LEAK_PROBE_FAMILIES: [&str; 4] = ["Helvetica", "Times", "Courier", "Menlo"];
+
+    /// A probe for leaks(1), run as
+    /// `leaks --atExit -- <test binary> --ignored --exact <test name>`:
+    /// font-kit's system source leaks one descriptor array a family it loads.
+    #[test]
+    #[ignore = "a probe for leaks(1)"]
+    fn leak_probe_font_kit_system_family() {
+        let source = font_kit::source::SystemSource::new();
+        for name in LEAK_PROBE_FAMILIES {
+            source.select_family_by_name(name).unwrap();
+        }
+    }
+
+    /// The same probe over this module's own lookup, which leaks nothing.
+    #[test]
+    #[ignore = "a probe for leaks(1)"]
+    fn leak_probe_system_family() {
+        for name in LEAK_PROBE_FAMILIES {
+            super::system_family(name).unwrap();
+        }
     }
 
     #[test]
