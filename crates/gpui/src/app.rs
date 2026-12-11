@@ -1791,6 +1791,7 @@ impl App {
         self.update(|cx| {
             let id = cx.windows.insert(None);
             let handle = WindowHandle::new(id);
+            let show = options.show;
             match Window::new(handle.into(), options, cx) {
                 Ok(mut window) => {
                     cx.window_update_stack.push(WindowUpdateEntry {
@@ -1813,6 +1814,14 @@ impl App {
                     // where DispatchTree::root_node_id asserts on empty nodes
                     let clear = window.draw(cx);
                     clear.clear(cx);
+                    // On macOS that frame otherwise waits for the first
+                    // display-link tick, 10-20 ms after the window's occlusion
+                    // change starts the link, and is drawn again first if
+                    // anything changed meanwhile. A window opened hidden keeps
+                    // it for the first frame after it is shown.
+                    if show && window.platform_window.presents_first_draw_on_open() {
+                        window.present();
+                    }
 
                     cx.window_handles.insert(id, window.handle);
                     cx.windows.get_mut(id).unwrap().replace(Box::new(window));

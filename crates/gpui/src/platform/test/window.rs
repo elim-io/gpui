@@ -67,6 +67,7 @@ pub(crate) struct TestWindowState {
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
+    presents_first_draw_on_open: bool,
 }
 
 #[derive(Clone)]
@@ -119,6 +120,9 @@ impl TestWindow {
             Some(r) => r.sprite_atlas(),
             None => Arc::new(HeadlessAtlas::default()),
         };
+        let presents_first_draw_on_open = platform
+            .upgrade()
+            .is_some_and(|platform| platform.presents_first_draw_on_open.get());
         Self(Rc::new(Mutex::new(TestWindowState {
             a11y_callbacks: None,
             bounds: params.bounds,
@@ -168,6 +172,7 @@ impl TestWindow {
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
+            presents_first_draw_on_open,
         })))
     }
     pub fn simulate_close(&self) {
@@ -538,6 +543,10 @@ impl PlatformWindow for TestWindow {
 
     fn is_active(&self) -> bool {
         false
+    }
+
+    fn presents_first_draw_on_open(&self) -> bool {
+        self.0.lock().presents_first_draw_on_open
     }
 
     fn visibility(&self) -> WindowVisibility {

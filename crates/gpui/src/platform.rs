@@ -1337,6 +1337,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Requests that the operating system draw attention to this window.
     fn request_attention(&self) {}
     fn is_active(&self) -> bool;
+    /// Whether `open_window` should present the frame it draws for a window
+    /// opened shown before returning, rather than at the platform's first
+    /// frame request.
+    fn presents_first_draw_on_open(&self) -> bool {
+        false
+    }
     /// The current [`WindowVisibility`]. Read once when the window is created;
     /// afterwards changes arrive through [`Self::on_visibility_change`].
     fn visibility(&self) -> WindowVisibility;

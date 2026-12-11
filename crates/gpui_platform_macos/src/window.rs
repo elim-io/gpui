@@ -1918,6 +1918,12 @@ impl PlatformWindow for MacWindow {
             .detach();
     }
 
+    fn presents_first_draw_on_open(&self) -> bool {
+        // The view's display link starts paused and resumes at the window's
+        // occlusion change: without this the first frame waits for it.
+        true
+    }
+
     fn is_active(&self) -> bool {
         // A window made key while its app is still activating answers YES to
         // isKeyWindow before the app is active. It is not active to a person
