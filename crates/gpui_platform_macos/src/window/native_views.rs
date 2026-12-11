@@ -786,7 +786,7 @@ pub(super) fn add_view_methods(decl: &mut ClassBuilder) {
 }
 
 /// GPUI windows subclass either `NSWindow` or `NSPanel`.
-fn window_superclass(this: &AnyObject) -> &'static AnyClass {
+pub(super) fn window_superclass(this: &AnyObject) -> &'static AnyClass {
     // SAFETY: `this` is a live window.
     let is_panel: bool = unsafe { msg_send![this, isKindOfClass: class!(NSPanel)] };
     if is_panel {
