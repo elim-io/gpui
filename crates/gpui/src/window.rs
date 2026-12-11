@@ -79,8 +79,6 @@ use native_view::NativeViewState;
 pub use native_view::{NativeView, NativeViewId};
 
 use self::a11y::A11y;
-#[cfg(not(target_family = "wasm"))]
-use self::a11y::ROOT_NODE_ID;
 use crate::util::{
     atomic_incr_if_not_zero, ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
     round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel,
@@ -2073,16 +2071,7 @@ impl Window {
 
         #[cfg(not(target_family = "wasm"))]
         if !accessibility_force_disabled {
-            let mut initial_root_node = accesskit::Node::new(accesskit::Role::Window);
-            if let Some(title) = &initial_window_title {
-                initial_root_node.set_label(title.to_string());
-            }
-            let initial_tree = accesskit::TreeUpdate {
-                nodes: vec![(ROOT_NODE_ID, initial_root_node)],
-                tree: Some(accesskit::TreeInfo::new(ROOT_NODE_ID)),
-                tree_id: accesskit::TreeId::ROOT,
-                focus: ROOT_NODE_ID,
-            };
+            let initial_tree = a11y::root_alone(initial_window_title.as_ref());
             let (activation_sender, activation_receiver) = async_channel::unbounded::<()>();
             let (deactivation_sender, deactivation_receiver) = async_channel::unbounded::<()>();
             let (action_sender, action_receiver) =
@@ -3073,6 +3062,16 @@ impl Window {
 
     /// Close this window.
     pub fn remove_window(&mut self) {
+        // A client may hold a node of this window past its close (a screen
+        // reader's cursor, a script reading again the row it pressed), and
+        // macOS's adapter resolves such a node's frame through its view's
+        // window, which the close takes away: the app aborted. The root alone,
+        // sent first, leaves the client no node to ask about.
+        #[cfg(not(target_family = "wasm"))]
+        if !self.removed && self.a11y.is_active() {
+            self.platform_window
+                .a11y_tree_update(self.a11y.root_alone());
+        }
         self.removed = true;
     }
 
@@ -12510,6 +12509,52 @@ mod tests {
             .map(|_| image::Frame::new(image::RgbaImage::new(width, height)))
             .collect::<SmallVec<[image::Frame; 1]>>();
         Arc::new(RenderImage::new(frames))
+    }
+
+    #[gpui::test]
+    fn test_removed_window_sends_its_accessibility_root_alone(cx: &mut TestAppContext) {
+        struct Panel;
+
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().id("panel").size_full().child(
+                    div()
+                        .id("row")
+                        .role(accesskit::Role::Button)
+                        .aria_label("Row")
+                        .h(px(20.)),
+                )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Panel);
+        cx.update(|window, _| window.set_window_title("Panel"));
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        let handle = cx.update(|window, _| window.window_handle());
+        let test_window = cx.test_window(handle);
+        assert!(
+            test_window
+                .0
+                .lock()
+                .a11y_last_update
+                .as_ref()
+                .is_some_and(|tree| tree.nodes.len() > 1),
+            "a frame under a client sends the window's nodes"
+        );
+
+        cx.update(|window, _| window.remove_window());
+        let sent = test_window
+            .0
+            .lock()
+            .a11y_last_update
+            .clone()
+            .expect("an update at the close");
+        assert_eq!(sent.nodes.len(), 1, "no node of the closed window is left");
+        let (id, root) = &sent.nodes[0];
+        assert_eq!(*id, sent.focus);
+        assert_eq!(root.role(), accesskit::Role::Window);
+        assert_eq!(root.label(), Some("Panel"));
     }
 }
 

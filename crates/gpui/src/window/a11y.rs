@@ -117,6 +117,21 @@ use std::sync::{
 /// The fixed AccessKit node ID used for the root of every window's a11y tree.
 pub(crate) const ROOT_NODE_ID: NodeId = NodeId(0);
 
+/// A window's tree with its root alone, labelled with the window's title.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn root_alone(window_title: Option<&SharedString>) -> TreeUpdate {
+    let mut root = accesskit::Node::new(accesskit::Role::Window);
+    if let Some(title) = window_title {
+        root.set_label(title.to_string());
+    }
+    TreeUpdate {
+        nodes: vec![(ROOT_NODE_ID, root)],
+        tree: Some(accesskit::TreeInfo::new(ROOT_NODE_ID)),
+        tree_id: accesskit::TreeId::ROOT,
+        focus: ROOT_NODE_ID,
+    }
+}
+
 /// A listener for an accessibility action on a specific node.
 pub(crate) type A11yActionListener =
     Box<dyn FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static>;
@@ -205,6 +220,12 @@ impl A11y {
 
     pub(crate) fn set_window_title(&mut self, title: impl Into<SharedString>) {
         self.window_title = Some(title.into());
+    }
+
+    /// The window's tree with its root alone.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn root_alone(&self) -> TreeUpdate {
+        root_alone(self.window_title.as_ref())
     }
 
     /// Ensures that [`Self::is_active`] returns up to date information.
