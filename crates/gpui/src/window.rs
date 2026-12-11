@@ -1547,6 +1547,7 @@ pub struct Window {
     focused_text_input: Option<FocusId>,
     pub(crate) image_cache_stack: Vec<AnyImageCache>,
     pub(crate) rendered_frame: Frame,
+    pub(crate) scroll_router: crate::scroll_motion::ScrollRouter,
     pub(crate) next_frame: Frame,
     next_hitbox_id: HitboxId,
     native_views: Vec<std::rc::Weak<NativeViewState>>,
@@ -2769,6 +2770,9 @@ impl Window {
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
+            scroll_router: crate::scroll_motion::ScrollRouter::new(
+                cx.background_executor().clone(),
+            ),
             modifiers,
             capslock,
             scale_factor,
@@ -7000,6 +7004,10 @@ impl Window {
             self.handle_inspector_mouse_event(event, cx);
             // When inspector is picking, all other mouse handling is skipped.
             return;
+        }
+
+        if event.is::<crate::ScrollEvent>() {
+            self.scroll_router.begin_event();
         }
 
         let mut mouse_listeners = mem::take(&mut self.rendered_frame.mouse_listeners);

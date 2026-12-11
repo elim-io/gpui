@@ -10,8 +10,9 @@
 use crate::{
     Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, ContentMask, DispatchPhase, Edges,
     Element, EntityId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
-    Overflow, Pixels, Point, ScrollDelta, ScrollEvent, Size, Style, StyleRefinement, Styled,
-    Window, point, px, size,
+    Overflow, Pixels, Point, ScrollEvent, Size, Style, StyleRefinement, Styled, Window, point, px,
+    scroll_motion::{AreaKey, Candidate},
+    size,
 };
 use refineable::Refineable as _;
 use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
@@ -61,6 +62,12 @@ impl std::fmt::Debug for ListState {
 struct StateInner {
     last_layout_bounds: Option<Bounds<Pixels>>,
     last_padding: Option<Edges<Pixels>>,
+    /// The stretch a gesture drew past an edge (paint only), see [`ListState::overscroll`].
+    overscroll: Point<Pixels>,
+    /// Where the window's scroll router last left the list: the anchor, and its top in pixels
+    /// then. Measuring items moves the pixels of an unchanged anchor; the router's motion moves
+    /// with them, where a programme's move (a new anchor) cancels it.
+    scroll_motion_mark: Option<(ListOffset, Pixels)>,
     items: SumTree<ListItem>,
     scroll_anchor: Option<ScrollAnchor>,
     alignment: ListAlignment,
@@ -312,6 +319,8 @@ impl ListState {
             last_layout_bounds: None,
             last_padding: None,
             items: Self::unmeasured_items(item_count, None),
+            overscroll: Point::default(),
+            scroll_motion_mark: None,
             scroll_anchor: None,
             alignment,
             overdraw,
@@ -535,6 +544,13 @@ impl ListState {
     /// Get the current scroll offset, in terms of the list's items.
     pub fn logical_scroll_top(&self) -> ListOffset {
         self.0.borrow().logical_scroll_top()
+    }
+
+    /// How far a gesture has pulled the items past an edge, drawn but not scrolled: positive
+    /// past the top, negative past the foot, zero at rest. [`Self::logical_scroll_top`] stays
+    /// inside the items meanwhile.
+    pub fn overscroll(&self) -> Point<Pixels> {
+        self.0.borrow().overscroll
     }
 
     /// Scroll the list by the given offset
@@ -906,6 +922,32 @@ impl StateInner {
         }
 
         cx.notify(current_view);
+    }
+
+    /// How far the items can move under an area `height` tall.
+    fn max_top(&self, height: Pixels, padding: Edges<Pixels>) -> Pixels {
+        (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.))
+    }
+
+    /// The top in pixels, within `max`: a bottom-aligned list with no anchor shows its end.
+    fn pixel_top(&self, max: Pixels) -> Pixels {
+        self.scroll_top(&self.logical_scroll_top()).min(max)
+    }
+
+    /// Moves the top to `top` pixels (a glide's step) as a scroll does: a bottom-aligned list
+    /// moved to its end follows its tail again.
+    fn set_top(&mut self, top: Pixels, max: Pixels) {
+        let top = top.clamp(px(0.), max);
+        if self.alignment == ListAlignment::Bottom && top == max {
+            self.set_scroll_anchor(None);
+        } else {
+            self.set_scroll_anchor(Some(self.list_offset_at_y(top)));
+        }
+    }
+
+    /// Notes where the router left the list, see `scroll_motion_mark`.
+    fn mark_scroll_motion(&mut self, max: Pixels) {
+        self.scroll_motion_mark = Some((self.logical_scroll_top(), self.pixel_top(max)));
     }
 
     fn logical_scroll_top(&self) -> ListOffset {
@@ -1289,6 +1331,7 @@ impl StateInner {
             if bounds.size.height > padding.top + padding.bottom {
                 let mut item_origin = bounds.origin + Point::new(padding.left, padding.top);
                 item_origin.y -= layout_response.scroll_top.offset_in_item;
+                item_origin.y += self.overscroll.y;
                 for item in &mut layout_response.item_layouts {
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
                         item.element.prepaint_at(item_origin, window, cx);
@@ -1563,6 +1606,33 @@ impl Element for List {
             state.measuring_behavior.reset();
         }
 
+        // A wheel's glide and a gesture's spring move on at the frame's time; a programme's
+        // move cancels them.
+        if !state.reset {
+            let key = Rc::as_ptr(&self.state.0) as AreaKey;
+            let max = point(px(0.), state.max_top(bounds.size.height, padding));
+            let top = state.pixel_top(max.y);
+            if let Some((anchor, marked_top)) = state.scroll_motion_mark
+                && anchor == state.logical_scroll_top()
+                && marked_top != top
+            {
+                window
+                    .scroll_router
+                    .shift(key, point(px(0.), marked_top - top));
+            }
+            let mut offset = point(px(0.), -top);
+            let now = window.scroll_router.now();
+            let (stretch, moving) = window.scroll_router.step(key, &mut offset, max, now);
+            if -offset.y != top {
+                state.set_top(-offset.y, max.y);
+            }
+            if moving {
+                window.request_animation_frame();
+            }
+            state.overscroll = stretch;
+            state.mark_scroll_motion(max.y);
+        }
+
         let mut autoscroll = true;
         let layout = loop {
             match state.prepaint_items(
@@ -1604,22 +1674,70 @@ impl Element for List {
         // to prevent the list from scrolling. This matches the ordering of
         // div-based scroll containers.
         let list_state = self.state.clone();
-        let height = bounds.size.height;
-        let scroll_top = prepaint.layout.scroll_top;
-        let hitbox_id = prepaint.hitbox.id;
-        let mut accumulated_scroll_delta = ScrollDelta::default();
+        let key = Rc::as_ptr(&self.state.0) as AreaKey;
+        let size = bounds.size;
+        let hitbox = prepaint.hitbox.clone();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-            if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
-                accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
-                let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
-                list_state.0.borrow_mut().scroll(
-                    &scroll_top,
-                    height,
-                    pixel_delta,
-                    current_view,
-                    window,
-                    cx,
-                )
+            // One gesture, one area (see `scroll_motion`): offer in the capture phase, take in
+            // the bubble phase.
+            let hit = hitbox.should_handle_scroll(window);
+            if !hit && !window.scroll_router.is_latched(key) {
+                return;
+            }
+            let state = &mut *list_state.0.borrow_mut();
+            // Drop scroll events after a reset, since the item heights are not known.
+            if state.reset {
+                return;
+            }
+            let padding = state.last_padding.unwrap_or_default();
+            let max = point(px(0.), state.max_top(size.height, padding));
+            let top = state.pixel_top(max.y);
+            if phase == DispatchPhase::Capture {
+                if hit {
+                    window.scroll_router.offer(Candidate {
+                        key,
+                        scrolls: point(false, true),
+                        max,
+                        offset: point(px(0.), -top),
+                        both: false,
+                        map_wheel: false,
+                    });
+                }
+                return;
+            }
+            let delta = event.delta.pixel_delta(px(20.));
+            if hit && delta.y > px(0.) {
+                // A scroll toward the start over the list stops following its tail, moved or
+                // not.
+                state.follow_state.stop_following();
+            }
+            let Some(delta) = window
+                .scroll_router
+                .take(key, event.scroll_phase, delta, |_| {})
+            else {
+                return;
+            };
+            let now = window.scroll_router.now();
+            let mut offset = point(px(0.), -top);
+            if window.scroll_router.apply(
+                key,
+                &mut offset,
+                max,
+                size,
+                delta,
+                !event.delta.precise(),
+                event.scroll_phase,
+                now,
+            ) {
+                let moved = point(px(0.), offset.y + top);
+                if moved.y == px(0.) {
+                    // Only the stretch changed: draw it.
+                    cx.notify(current_view);
+                } else {
+                    let scroll_top = state.list_offset_at_y(top);
+                    state.scroll(&scroll_top, size.height, moved, current_view, window, cx);
+                }
+                state.mark_scroll_motion(max.y);
             }
         });
 

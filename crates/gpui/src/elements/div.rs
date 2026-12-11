@@ -15,16 +15,17 @@
 //! and Tailwind-like styling that you can use to build your own custom elements. Div is
 //! constructed by combining these two systems into an all-in-one element.
 
+use crate::scroll_motion::{AreaKey, Candidate};
 use crate::{
     Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, BackGestureEvent, Bounds, ClickEvent,
     DispatchPhase, Display, Element, ElementId, Entity, EntityId, ExternalDragPayload,
     ExternalDragPayloadSource, FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox,
-    HitboxBehavior, HitboxId, InspectorElementId, IsZero, KeyContext, KeyDownEvent, KeyUpEvent,
+    HitboxBehavior, HitboxId, InspectorElementId, KeyContext, KeyDownEvent, KeyUpEvent,
     KeyboardButton, KeyboardClickEvent, LayoutId, LongPressEvent, ModifiersChangedEvent,
     MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels,
-    Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled, Task,
-    TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
+    Point, Render, ScrollEvent, ScrollPhase, SharedString, Size, Style, StyleRefinement, Styled,
+    Task, TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -2151,6 +2152,8 @@ impl Element for Div {
                     return hitbox;
                 }
 
+                // The stretch past an edge is paint only: the offset stays inside the content.
+                let scroll_offset = scroll_offset + mem::take(&mut window.scroll_router.overscroll);
                 window.with_image_cache(image_cache, |window| {
                     window.with_element_offset(scroll_offset, |window| {
                         if let Some(order_fn) = &self.prepaint_order_fn {
@@ -2257,6 +2260,8 @@ pub struct Interactivity {
     pub hovered: Option<bool>,
     pub(crate) tooltip_id: Option<TooltipId>,
     pub(crate) content_size: Size<Pixels>,
+    /// How far the content can move, set at prepaint for the scroll listener.
+    pub(crate) scroll_max: Cell<Point<Pixels>>,
     pub(crate) key_context: Option<KeyContext>,
     pub(crate) focusable: bool,
     pub(crate) tracked_focus_handle: Option<FocusHandle>,
@@ -2618,7 +2623,21 @@ impl Interactivity {
                 .max(&Default::default());
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
             // were removed or the bounds became larger).
+            let key = Rc::as_ptr(scroll_offset) as AreaKey;
             let mut scroll_offset = scroll_offset.borrow_mut();
+
+            // A wheel's glide and a gesture's spring move on at the frame's time; a
+            // programme's move cancels them.
+            let now = window.scroll_router.now();
+            let (stretch, moving) =
+                window
+                    .scroll_router
+                    .step(key, &mut scroll_offset, scroll_max, now);
+            if moving {
+                window.request_animation_frame();
+            }
+            window.scroll_router.overscroll = stretch;
+            self.scroll_max.set(scroll_max);
 
             scroll_offset.x = scroll_offset.x.clamp(-scroll_max.x, px(0.));
             if scroll_to_bottom {
@@ -2630,10 +2649,12 @@ impl Interactivity {
             if let Some(mut scroll_handle_state) = tracked_scroll_handle {
                 scroll_handle_state.max_offset = scroll_max;
                 scroll_handle_state.bounds = bounds;
+                scroll_handle_state.overscroll = stretch;
             }
 
             *scroll_offset
         } else {
+            window.scroll_router.overscroll = Point::default();
             Point::default()
         }
     }
@@ -3540,56 +3561,69 @@ impl Interactivity {
         if let Some(scroll_offset) = self.scroll_offset.clone() {
             let ongoing_scroll = self.ongoing_scroll.clone();
             let overflow = style.overflow;
-            let allow_concurrent_scroll = style.allow_concurrent_scroll;
             let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
+            let candidate = Candidate {
+                key: Rc::as_ptr(&scroll_offset) as AreaKey,
+                scrolls: point(
+                    overflow.x == Overflow::Scroll,
+                    overflow.y == Overflow::Scroll,
+                ),
+                max: self.scroll_max.get(),
+                offset: Point::default(),
+                both: style.allow_concurrent_scroll,
+                map_wheel: !restrict_scroll_to_axis,
+            };
             let line_height = window.line_height();
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
-                    let mut scroll_offset = scroll_offset.borrow_mut();
-                    let old_scroll_offset = *scroll_offset;
-                    let mut delta = event.delta.pixel_delta(line_height);
-
-                    if restrict_scroll_to_axis
-                        && event.delta.precise()
-                        && let Some(ongoing_scroll) = &ongoing_scroll
-                    {
-                        ongoing_scroll
-                            .borrow_mut()
-                            .filter(&mut delta, event.touch_phase);
+                // One gesture, one area: every area under the pointer offers itself in the
+                // capture phase (outermost first), and the window's router gives the event to
+                // one of them, the latched one wherever the pointer is now.
+                let key = candidate.key;
+                let hit = hitbox.should_handle_scroll(window);
+                if phase == DispatchPhase::Capture {
+                    if hit {
+                        let offset = *scroll_offset.borrow();
+                        window.scroll_router.offer(Candidate {
+                            offset,
+                            ..candidate
+                        });
                     }
-
-                    let mut delta_x = match overflow.x {
-                        Overflow::Scroll if !delta.x.is_zero() => delta.x,
-                        Overflow::Scroll
-                            if !restrict_scroll_to_axis && overflow.y != Overflow::Scroll =>
-                        {
-                            delta.y
-                        }
-                        _ => Pixels::ZERO,
-                    };
-                    let mut delta_y = match overflow.y {
-                        Overflow::Scroll if !delta.y.is_zero() => delta.y,
-                        Overflow::Scroll
-                            if !restrict_scroll_to_axis && overflow.x != Overflow::Scroll =>
-                        {
-                            delta.x
-                        }
-                        _ => Pixels::ZERO,
-                    };
-                    if !allow_concurrent_scroll && !delta_x.is_zero() && !delta_y.is_zero() {
-                        if delta_x.abs() > delta_y.abs() {
-                            delta_y = Pixels::ZERO;
-                        } else {
-                            delta_x = Pixels::ZERO;
-                        }
-                    }
-                    scroll_offset.y += delta_y;
-                    scroll_offset.x += delta_x;
-                    if *scroll_offset != old_scroll_offset {
-                        cx.notify(current_view);
-                    }
+                    return;
+                }
+                if !hit && !window.scroll_router.is_latched(key) {
+                    return;
+                }
+                let delta = event.delta.pixel_delta(line_height);
+                let precise = event.delta.precise();
+                let Some(delta) =
+                    window
+                        .scroll_router
+                        .take(key, event.scroll_phase, delta, |delta| {
+                            if restrict_scroll_to_axis
+                                && precise
+                                && let Some(ongoing_scroll) = &ongoing_scroll
+                            {
+                                ongoing_scroll.borrow_mut().filter(delta, event.touch_phase);
+                            }
+                        })
+                else {
+                    return;
+                };
+                let now = window.scroll_router.now();
+                let mut offset = scroll_offset.borrow_mut();
+                if window.scroll_router.apply(
+                    key,
+                    &mut offset,
+                    candidate.max,
+                    hitbox.bounds.size,
+                    delta,
+                    !precise,
+                    event.scroll_phase,
+                    now,
+                ) {
+                    cx.notify(current_view);
                 }
             });
         }
@@ -4453,6 +4487,7 @@ struct ScrollHandleState {
     ongoing_scroll: Rc<RefCell<OngoingScroll>>,
     bounds: Bounds<Pixels>,
     max_offset: Point<Pixels>,
+    overscroll: Point<Pixels>,
     child_bounds: Vec<Bounds<Pixels>>,
     scroll_to_bottom: bool,
     overflow: Point<Overflow>,
@@ -4498,6 +4533,13 @@ impl ScrollHandle {
     /// Get the maximum scroll offset.
     pub fn max_offset(&self) -> Point<Pixels> {
         self.0.borrow().max_offset
+    }
+
+    /// How far a gesture has pulled the content past an edge, drawn but not scrolled:
+    /// positive past the start, negative past the end, zero at rest. [`Self::offset`] stays
+    /// inside the content meanwhile.
+    pub fn overscroll(&self) -> Point<Pixels> {
+        self.0.borrow().overscroll
     }
 
     /// Get the top child that's scrolled into view.
@@ -4622,6 +4664,28 @@ impl ScrollHandle {
     pub fn scroll_to_bottom(&self) {
         let mut state = self.0.borrow_mut();
         state.scroll_to_bottom = true;
+    }
+
+    /// Moves the area by `delta` as a wheel's notch does: the offset glides to its target,
+    /// which stays inside the content (a page key's move).
+    pub fn glide_by(&self, delta: Point<Pixels>, window: &mut Window) {
+        let state = self.0.borrow();
+        let key = Rc::as_ptr(&state.offset) as AreaKey;
+        let now = window.scroll_router.now();
+        let mut offset = state.offset.borrow_mut();
+        if window.scroll_router.apply(
+            key,
+            &mut offset,
+            state.max_offset,
+            state.bounds.size,
+            delta,
+            true,
+            ScrollPhase::None,
+            now,
+        ) {
+            // Becoming dirty wakes a paused display link, so the glide's first step is drawn.
+            window.refresh();
+        }
     }
 
     /// Set the offset explicitly. The offset is the distance from the top left of the
