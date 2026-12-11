@@ -3383,6 +3383,23 @@ impl Interactivity {
                 });
             }
 
+            // While the button is held, the pressed look follows the pointer
+            // out of the element and back in.
+            let press_left = element_state.press_left.clone();
+            if self.active_style.is_some() {
+                let active_state = active_state.clone();
+                let press_left = press_left.clone();
+                let hitbox = hitbox.clone();
+                window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, _cx| {
+                    if phase == DispatchPhase::Bubble && active_state.borrow().element {
+                        let left = !hitbox.is_hovered(window);
+                        if press_left.replace(left) != left {
+                            window.refresh();
+                        }
+                    }
+                });
+            }
+
             {
                 let active_group_hitbox = self
                     .group_active_style
@@ -3399,6 +3416,7 @@ impl Interactivity {
                                 group: group_hovered,
                                 element: element_hovered,
                             };
+                            press_left.set(false);
                             window.refresh();
                         }
                     }
@@ -3659,8 +3677,12 @@ impl Interactivity {
                 style.refine(&group.style)
             }
 
+            // A press looks pressed only while the pointer is over the element
+            // that took it, as a native button does: releasing elsewhere does
+            // not click it.
             if let Some(active_style) = self.active_style.as_ref()
                 && clicked_state.element
+                && !element_state.press_left.get()
             {
                 style.refine(active_style)
             }
@@ -3772,6 +3794,10 @@ pub struct InteractiveElementState {
     /// or visible tooltip is still hovered after the element has moved.
     tooltip_source_bounds: Option<Rc<Cell<Bounds<Pixels>>>>,
     long_press_tooltip_active: Option<Rc<Cell<bool>>>,
+    /// Whether the pointer left the element while it is pressed. Kept apart
+    /// from the clicked state so that layout, which runs without a hitbox,
+    /// sees it too.
+    press_left: Rc<Cell<bool>>,
 }
 
 /// Whether or not the element or a group that contains it is clicked by the mouse.
@@ -4694,6 +4720,74 @@ mod tests {
         assert_eq!(render_count.get(), initial_render_count + 2);
         assert_eq!(anonymous_paint_count.get(), 1);
         assert_eq!(stateful_width.get(), px(10.));
+    }
+
+    struct PressTestView {
+        content_left: Rc<Cell<Pixels>>,
+        clicks: Rc<Cell<usize>>,
+    }
+
+    impl Render for PressTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let content_left = self.content_left.clone();
+            let clicks = self.clicks.clone();
+            div().size_full().child(
+                div()
+                    .id("pressable")
+                    .ml(px(20.))
+                    .mt(px(20.))
+                    .size(px(50.))
+                    .active(|style| style.pl(px(4.)))
+                    .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+                    .child(canvas(
+                        move |bounds, _, _| content_left.set(bounds.origin.x),
+                        |_, _, _, _| {},
+                    )),
+            )
+        }
+    }
+
+    /// A pressed element looks pressed only while the pointer is over it, and
+    /// follows the pointer out and back in while the button is held; a release
+    /// outside does not click it.
+    #[gpui::test]
+    fn active_style_follows_the_pointer_while_pressed(cx: &mut TestAppContext) {
+        let content_left = Rc::new(Cell::new(px(0.)));
+        let clicks = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view({
+            let content_left = content_left.clone();
+            let clicks = clicks.clone();
+            move |_, _| PressTestView {
+                content_left,
+                clicks,
+            }
+        });
+        let inside = point(px(30.), px(30.));
+        let outside = point(px(100.), px(100.));
+        let held = Some(MouseButton::Left);
+        let none = crate::Modifiers::none();
+        let lit = |content_left: &Rc<Cell<Pixels>>| content_left.get() == px(24.);
+
+        cx.simulate_mouse_move(inside, None, none);
+        assert!(!lit(&content_left));
+        cx.simulate_mouse_down(inside, MouseButton::Left, none);
+        assert!(lit(&content_left), "a press inside lights the element");
+        cx.simulate_mouse_move(outside, held, none);
+        assert!(!lit(&content_left), "the pointer dragged off unlights it");
+        cx.simulate_mouse_move(inside, held, none);
+        assert!(
+            lit(&content_left),
+            "the pointer back over it lights it again"
+        );
+        cx.simulate_mouse_up(inside, MouseButton::Left, none);
+        assert!(!lit(&content_left));
+        assert_eq!(clicks.get(), 1);
+
+        cx.simulate_mouse_down(inside, MouseButton::Left, none);
+        cx.simulate_mouse_move(outside, held, none);
+        cx.simulate_mouse_up(outside, MouseButton::Left, none);
+        assert!(!lit(&content_left));
+        assert_eq!(clicks.get(), 1, "a release outside does not click");
     }
 
     struct HoverListenerLayoutTestView {
