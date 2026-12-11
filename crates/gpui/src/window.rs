@@ -1560,6 +1560,7 @@ pub struct Window {
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
+    keys_on_rendered_frame: bool,
     default_prevented: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
@@ -2769,6 +2770,7 @@ impl Window {
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
+            keys_on_rendered_frame: false,
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
@@ -3030,6 +3032,16 @@ impl Window {
     /// Obtain a handle to the window that belongs to this context.
     pub fn window_handle(&self) -> AnyWindowHandle {
         self.handle
+    }
+
+    /// Dispatch keys on the frame drawn last while the focus is the same as
+    /// then, instead of drawing the window first whenever a view changed since.
+    /// A window whose content changes every frame (a terminal under a flood of
+    /// output) otherwise draws itself whole before each key and throws that
+    /// drawing away; with this on, a key sees key contexts up to one frame old.
+    /// A focus change still draws first. Off by default.
+    pub fn set_keys_on_rendered_frame(&mut self, on: bool) {
+        self.keys_on_rendered_frame = on;
     }
 
     /// Mark the window as dirty, scheduling it to be redrawn on the next frame.
@@ -7051,7 +7063,9 @@ impl Window {
     }
 
     fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) {
-        if self.invalidator.is_dirty() {
+        if self.invalidator.is_dirty()
+            && !(self.keys_on_rendered_frame && self.rendered_frame.focus == self.focus)
+        {
             self.draw(cx).clear(cx);
         }
 
@@ -10231,6 +10245,72 @@ mod tests {
             assert!(
                 !unpresented,
                 "platform asks: {platform_asks}, show: {show}: the first frame request presents"
+            );
+        }
+    }
+
+    struct KeyTarget {
+        focus: FocusHandle,
+        renders: Rc<Cell<usize>>,
+        renders_at_key: Rc<Cell<Option<usize>>>,
+    }
+
+    impl Render for KeyTarget {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            let renders = self.renders.clone();
+            let renders_at_key = self.renders_at_key.clone();
+            div()
+                .size_full()
+                .track_focus(&self.focus)
+                .on_key_down(move |_, _, _| renders_at_key.set(Some(renders.get())))
+        }
+    }
+
+    /// With keys on the rendered frame, a key reaches its listener on the
+    /// frame drawn last while the focus is unchanged; otherwise, and after a
+    /// focus change, the window draws first.
+    #[gpui::test]
+    fn test_keys_on_rendered_frame(cx: &mut TestAppContext) {
+        for (on, refocus, draws_first) in [
+            (false, false, true),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let renders = Rc::new(Cell::new(0));
+            let renders_at_key = Rc::new(Cell::new(None));
+            let window = cx.add_window({
+                let renders = renders.clone();
+                let renders_at_key = renders_at_key.clone();
+                move |_, cx| KeyTarget {
+                    focus: cx.focus_handle(),
+                    renders,
+                    renders_at_key,
+                }
+            });
+            window
+                .update(cx, |view, window, cx| {
+                    window.set_keys_on_rendered_frame(on);
+                    window.focus(&view.focus, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let drawn = renders.get();
+            let view = window.root(cx).unwrap();
+            cx.update_window(window.into(), |_, window, cx| {
+                if refocus {
+                    // The focus moved since the frame drawn last.
+                    window.rendered_frame.focus = None;
+                }
+                view.update(cx, |_, cx| cx.notify());
+                window.dispatch_keystroke(Keystroke::parse("a").unwrap(), cx);
+            })
+            .unwrap();
+            let expected = if draws_first { drawn + 1 } else { drawn };
+            assert_eq!(
+                renders_at_key.get(),
+                Some(expected),
+                "on: {on}, refocus: {refocus}"
             );
         }
     }
