@@ -38,5 +38,8 @@ pub(super) fn to_shape(style: CursorStyle) -> Shape {
         CursorStyle::DragLink => Shape::Alias,
         CursorStyle::DragCopy => Shape::Copy,
         CursorStyle::ContextualMenu => Shape::ContextMenu,
+        CursorStyle::Move => Shape::Move,
+        // The cursor-shape protocol has no pen.
+        CursorStyle::Pen => Shape::Crosshair,
     }
 }

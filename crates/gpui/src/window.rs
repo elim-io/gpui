@@ -11982,6 +11982,43 @@ mod tests {
         );
     }
 
+    /// The move and pen cursors reach the platform as any other style does.
+    #[gpui::test]
+    fn test_move_and_pen_cursors_reach_the_platform(cx: &mut TestAppContext) {
+        struct Canvas;
+
+        impl Render for Canvas {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .child(div().w(px(50.)).h_full().cursor(CursorStyle::Move))
+                    .child(div().w(px(50.)).h_full().cursor(CursorStyle::Pen))
+            }
+        }
+
+        let window = cx.add_window(|_, _| Canvas);
+        let cursor_observer = cx.clone();
+        for (x, style) in [(10., CursorStyle::Move), (60., CursorStyle::Pen)] {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.hovered.set(true);
+                window.active.set(true);
+                window.draw(cx).clear(cx);
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position: point(px(x), px(10.)),
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+            assert_eq!(cursor_observer.test_platform().cursor_style(), style);
+        }
+    }
+
     #[gpui::test]
     fn test_large_animated_image_evicts_inactive_frames(cx: &mut TestAppContext) {
         let animation = make_test_render_image(3, 16, 16);

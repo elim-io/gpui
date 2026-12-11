@@ -1394,6 +1394,8 @@ pub(super) fn cursor_style_to_icon_names(style: CursorStyle) -> &'static [&'stat
         CursorStyle::DragLink => &["alias"],
         CursorStyle::DragCopy => &["copy"],
         CursorStyle::ContextualMenu => &["context-menu"],
+        CursorStyle::Move => &["move", "fleur"],
+        CursorStyle::Pen => &["pencil", "crosshair", "cross"],
     }
 }
 
@@ -1818,6 +1820,20 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "libxkbcommon failed to create an XKB context"
+        );
+    }
+
+    #[test]
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    fn test_move_and_pen_cursor_icon_names() {
+        assert_eq!(
+            cursor_style_to_icon_names(CursorStyle::Move),
+            &["move", "fleur"]
+        );
+        assert_eq!(
+            cursor_style_to_icon_names(CursorStyle::Pen)[0],
+            "pencil",
+            "the pen falls back to a crosshair where a theme has no pencil"
         );
     }
 

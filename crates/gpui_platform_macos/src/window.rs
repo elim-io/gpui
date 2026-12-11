@@ -68,7 +68,7 @@ use std::{
     ptr::{self, NonNull},
     rc::{Rc, Weak},
     sync::{
-        Arc, Once,
+        Arc, Once, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -2876,7 +2876,122 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
             CursorStyle::DragLink => msg_send![class!(NSCursor), dragLinkCursor],
             CursorStyle::DragCopy => msg_send![class!(NSCursor), dragCopyCursor],
             CursorStyle::ContextualMenu => msg_send![class!(NSCursor), contextualMenuCursor],
+            // AppKit has no public four arrows (its private `_moveCursor`
+            // raises on macOS 27) and no pen: both are drawn from SF Symbols.
+            CursorStyle::Move => {
+                static MOVE: OnceLock<usize> = OnceLock::new();
+                symbol_cursor(
+                    &MOVE,
+                    "arrow.up.and.down.and.arrow.left.and.right",
+                    (12.0, 12.0),
+                )
+            }
+            CursorStyle::Pen => {
+                static PEN: OnceLock<usize> = OnceLock::new();
+                // The pencil's tip stands at the drawing's bottom left.
+                symbol_cursor(&PEN, "pencil", (4.0, 20.0))
+            }
         }
+    }
+}
+
+/// A cursor AppKit has none of: the SF Symbol `name` in black over a white
+/// outline, as the system's cursors are drawn, on a 24-point square with its
+/// hot spot at `hot` from the top left. Made once into `cell`; the crosshair
+/// when the symbol is missing.
+///
+/// # Safety
+///
+/// Must be called on the AppKit main thread.
+unsafe fn symbol_cursor(cell: &OnceLock<usize>, name: &str, hot: (f64, f64)) -> *mut AnyObject {
+    const SIDE: f64 = 24.0;
+    let made = *cell.get_or_init(|| {
+        // SAFETY: plain AppKit class and instance methods with the argument
+        // types their signatures declare, called on the main thread.
+        unsafe {
+            let nil: *mut AnyObject = ptr::null_mut();
+            let symbol: *mut AnyObject = msg_send![
+                class!(NSImage),
+                imageWithSystemSymbolName: ns_string(name),
+                accessibilityDescription: nil
+            ];
+            if symbol.is_null() {
+                return 0;
+            }
+            let tinted = |color: *mut AnyObject| -> *mut AnyObject {
+                let colors: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: color];
+                let palette: *mut AnyObject = msg_send![
+                    class!(NSImageSymbolConfiguration),
+                    configurationWithPaletteColors: colors
+                ];
+                // 15 points, semibold (NSFontWeightSemibold), the medium scale.
+                let weight: *mut AnyObject = msg_send![
+                    class!(NSImageSymbolConfiguration),
+                    configurationWithPointSize: 15.0f64,
+                    weight: 0.3f64,
+                    scale: 2 as NSInteger
+                ];
+                let both: *mut AnyObject =
+                    msg_send![weight, configurationByApplyingConfiguration: palette];
+                msg_send![symbol, imageWithSymbolConfiguration: both]
+            };
+            let white = tinted(msg_send![class!(NSColor), whiteColor]);
+            let black = tinted(msg_send![class!(NSColor), blackColor]);
+            if white.is_null() || black.is_null() {
+                return 0;
+            }
+            let image: *mut AnyObject = msg_send![class!(NSImage), alloc];
+            let image: *mut AnyObject = msg_send![image, initWithSize: NSSize::new(SIDE, SIDE)];
+            let place = NSRect::new(NSPoint::new(3.0, 3.0), NSSize::new(SIDE - 6.0, SIDE - 6.0));
+            let whole = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
+            // NSCompositingOperationSourceOver
+            let over: NSUInteger = 2;
+            let _: () = msg_send![image, lockFocus];
+            for (dx, dy) in [
+                (-1.0, 0.0),
+                (1.0, 0.0),
+                (0.0, -1.0),
+                (0.0, 1.0),
+                (-1.0, -1.0),
+                (1.0, 1.0),
+                (-1.0, 1.0),
+                (1.0, -1.0),
+            ] {
+                let at = NSRect::new(
+                    NSPoint::new(place.origin.x + dx, place.origin.y + dy),
+                    place.size,
+                );
+                let _: () = msg_send![
+                    white,
+                    drawInRect: at,
+                    fromRect: whole,
+                    operation: over,
+                    fraction: 1.0f64
+                ];
+            }
+            let _: () = msg_send![
+                black,
+                drawInRect: place,
+                fromRect: whole,
+                operation: over,
+                fraction: 1.0f64
+            ];
+            let _: () = msg_send![image, unlockFocus];
+            let cursor: *mut AnyObject = msg_send![class!(NSCursor), alloc];
+            let cursor: *mut AnyObject = msg_send![
+                cursor,
+                initWithImage: image,
+                hotSpot: NSPoint::new(hot.0, hot.1)
+            ];
+            let _: () = msg_send![image, release];
+            cursor as usize
+        }
+    });
+    if made == 0 {
+        // SAFETY: an NSCursor class method returning a cursor.
+        unsafe { msg_send![class!(NSCursor), crosshairCursor] }
+    } else {
+        made as *mut AnyObject
     }
 }
 
@@ -4497,6 +4612,36 @@ mod tests {
                     forKey: ns_string("NSScreenNumber")
                 ];
                 assert_eq!(display_id_for_screen(screen), Some(display_id));
+            }
+        });
+    }
+
+    /// Every cursor style maps to a cursor; the move and pen cursors are drawn
+    /// from their SF Symbols, made once.
+    #[test]
+    fn every_cursor_style_has_a_cursor() {
+        use strum::IntoEnumIterator as _;
+        autoreleasepool(|_| unsafe {
+            if native_cursor(CursorStyle::Arrow).is_null() {
+                // AppKit hands out no cursors outside a window-server session
+                // (a test run over ssh). Mapping every style still checks the
+                // messages' argument encodings.
+                for style in CursorStyle::iter() {
+                    native_cursor(style);
+                }
+                return;
+            }
+            for style in CursorStyle::iter() {
+                assert!(!native_cursor(style).is_null(), "{style:?}");
+            }
+            let crosshair = native_cursor(CursorStyle::Crosshair);
+            for style in [CursorStyle::Move, CursorStyle::Pen] {
+                let cursor = native_cursor(style);
+                assert!(!ptr::eq(cursor, crosshair), "{style:?} fell back");
+                assert!(ptr::eq(cursor, native_cursor(style)), "{style:?} made once");
+                let image: *mut AnyObject = msg_send![cursor, image];
+                let size: NSSize = msg_send![image, size];
+                assert_eq!((size.width, size.height), (24.0, 24.0), "{style:?}");
             }
         });
     }
