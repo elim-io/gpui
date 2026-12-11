@@ -12511,6 +12511,72 @@ mod tests {
             .collect::<SmallVec<[image::Frame; 1]>>();
         Arc::new(RenderImage::new(frames))
     }
+
+    #[gpui::test]
+    fn test_cached_view_keeps_its_accessibility_nodes(cx: &mut TestAppContext) {
+        struct Child;
+
+        impl Render for Child {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("cached-label")
+                    .role(accesskit::Role::Label)
+                    .aria_label("Cached label")
+                    .size_full()
+            }
+        }
+
+        struct Parent {
+            renders: usize,
+            child: Entity<Child>,
+        }
+
+        impl Render for Parent {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                div()
+                    .id("parent")
+                    .size_full()
+                    .child(
+                        div()
+                            .id("renders")
+                            .role(accesskit::Role::Label)
+                            .aria_label(format!("renders {}", self.renders))
+                            .h(px(20.)),
+                    )
+                    .child(
+                        crate::AnyView::from(self.child.clone())
+                            .cached(crate::StyleRefinement::default().size_full()),
+                    )
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, cx| Parent {
+            renders: 0,
+            child: cx.new(|_| Child),
+        });
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        let child_in_tree = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| {
+                window
+                    .debug_a11y_tree_json()
+                    .is_some_and(|json| json.contains("Cached label"))
+            })
+        };
+        assert!(child_in_tree(cx));
+        let renders = view.read_with(cx, |view, _| view.renders);
+
+        // The parent redraws and the cached child is clean: a frame that reuses
+        // the child's prepaint.
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.renders) > renders);
+        assert!(
+            child_in_tree(cx),
+            "the cached child's node is in the second frame's tree"
+        );
+    }
 }
 
 #[cfg(all(test, any(feature = "inspector", debug_assertions)))]

@@ -567,6 +567,9 @@ fn prepaint_view(
                     && element_state.cache_key.matches(&cache_key)
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
+                    // A reused prepaint replays no accessibility nodes: while a client
+                    // reads the tree, a cached view is drawn again so its nodes stay.
+                    && !window.a11y.is_active()
                 {
                     let prepaint_start = window.prepaint_index();
                     window.reuse_prepaint(element_state.prepaint_range.clone());
