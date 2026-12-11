@@ -1,8 +1,8 @@
 use crate::{
-    ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
-    HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
-    TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
+    ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, FontId,
+    GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement,
+    LayoutId, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size,
+    TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
     WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use anyhow::Context as _;
@@ -765,6 +765,29 @@ impl TextMeasure {
             .map(|lines| (lines, len))
             .unwrap_or_default();
         let mut lines = lines;
+        // Truncation decides its cut on the plain wrap, so a truncated text is not hyphenated.
+        if let Some(language) = text_style.text_hyphens.as_ref()
+            && wrap_width.is_some()
+            && truncate_width.is_none()
+        {
+            let text_system = cx.text_system().clone();
+            let hyphen = |font_id: FontId| {
+                let glyph = text_system.glyph_for_char(font_id, '-')?;
+                let advance = text_system.advance(font_id, font_size, '-').ok()?;
+                Some((glyph, advance.width))
+            };
+            for line in lines.iter_mut() {
+                let text = line.text.clone();
+                let hyphen_before =
+                    |before: usize| text_system.hyphen_before(&text, before, language);
+                line.layout = Arc::new(line.layout.hyphenated(
+                    &text,
+                    text_style.line_clamp,
+                    &hyphen_before,
+                    &hyphen,
+                ));
+            }
+        }
         if text_style.text_justify {
             for line in lines.iter_mut() {
                 if !line.layout.wrap_boundaries.is_empty() {

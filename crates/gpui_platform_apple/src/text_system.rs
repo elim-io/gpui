@@ -208,6 +208,10 @@ impl PlatformTextSystem for AppleTextSystem {
         self.0.read().glyph_for_char(font_id, ch)
     }
 
+    fn hyphen_before(&self, text: &str, before: usize, locale: &str) -> Option<usize> {
+        hyphen_before(text, before, locale)
+    }
+
     fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
         self.0.read().raster_bounds(params)
     }
@@ -805,6 +809,58 @@ impl<'a> StringIndexConverter<'a> {
 /// although the caller owns it, so every call leaks one array. font-kit's
 /// `SystemSource::select_family_by_name` goes through it, so this module calls
 /// the function directly instead. `None`: no font matches.
+/// Core Foundation's hyphenation (`CFStringGetHyphenationLocationBeforeIndex`, the patterns the
+/// system carries for its languages): the last hyphen place before `before` in `text` for
+/// `locale`, both UTF-8 indices.
+fn hyphen_before(text: &str, before: usize, locale: &str) -> Option<usize> {
+    use core_foundation::base::kCFAllocatorDefault;
+    use core_foundation_sys::locale::CFLocaleCreate;
+    use core_foundation_sys::string::{
+        CFStringGetHyphenationLocationBeforeIndex, CFStringIsHyphenationAvailableForLocale,
+    };
+    let before = before.min(text.len());
+    if !text.is_char_boundary(before) {
+        return None;
+    }
+    let utf16_before = text[..before].encode_utf16().count() as isize;
+    let string = CFString::new(text);
+    let identifier = CFString::new(locale);
+    // SAFETY: the locale created here is released before returning; the string and the
+    // identifier outlive the calls, and the range is the whole string.
+    let found = unsafe {
+        let locale = CFLocaleCreate(kCFAllocatorDefault, identifier.as_concrete_TypeRef());
+        if locale.is_null() {
+            return None;
+        }
+        let found = if CFStringIsHyphenationAvailableForLocale(locale) == 0 {
+            -1
+        } else {
+            let mut hyphen_char = 0u32;
+            CFStringGetHyphenationLocationBeforeIndex(
+                string.as_concrete_TypeRef(),
+                utf16_before,
+                CFRange::init(0, string.char_len()),
+                0,
+                locale,
+                &mut hyphen_char,
+            )
+        };
+        core_foundation::base::CFRelease(locale.cast());
+        found
+    };
+    if found <= 0 || found >= utf16_before {
+        return None;
+    }
+    let mut units = 0isize;
+    for (index, ch) in text.char_indices() {
+        if units == found {
+            return Some(index);
+        }
+        units += ch.len_utf16() as isize;
+    }
+    None
+}
+
 fn matching_descriptors(collection: CTFontCollectionRef) -> Option<CFArray<CTFontDescriptor>> {
     unsafe extern "C" {
         fn CTFontCollectionCreateMatchingFontDescriptors(
@@ -1583,5 +1639,29 @@ mod tests {
         let layout = fonts.layout_line(text, px(16.), font_runs);
         assert_eq!(layout.len, 0);
         assert!(layout.runs.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod hyphen_tests {
+    /// The system's patterns give a place inside an English and a Russian word, as a UTF-8 index
+    /// of the text, a place before an earlier limit when asked again, and none in a short word.
+    #[test]
+    fn the_system_hyphenates_english_and_russian() {
+        let english = "an extraordinary";
+        let place = super::hyphen_before(english, english.len(), "en").expect("extraordinary");
+        assert!(place > 3 && place < english.len(), "{place}");
+        if let Some(earlier) = super::hyphen_before(english, place, "en") {
+            assert!(earlier < place, "{earlier} before {place}");
+        }
+        let russian = "необыкновенный";
+        let place = super::hyphen_before(russian, russian.len(), "ru").expect("необыкновенный");
+        assert!(russian.is_char_boundary(place) && place > 0 && place < russian.len());
+        assert_eq!(super::hyphen_before("an", 2, "en"), None);
+        assert_eq!(
+            super::hyphen_before(english, 3, "en"),
+            None,
+            "not past `before`"
+        );
     }
 }

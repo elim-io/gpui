@@ -483,6 +483,10 @@ pub struct TextStyle {
     /// `TextAlign` elsewhere stays exhaustive.
     pub text_justify: bool,
 
+    /// Words broken with a hyphen at a line's end where the platform's patterns for this
+    /// language ("en", "ru") allow, when the text wraps.
+    pub text_hyphens: Option<SharedString>,
+
     /// The number of lines to display before truncating the text
     pub line_clamp: Option<usize>,
 }
@@ -506,6 +510,7 @@ impl Default for TextStyle {
             text_overflow: None,
             text_align: TextAlign::default(),
             text_justify: false,
+            text_hyphens: None,
             line_clamp: None,
         }
     }

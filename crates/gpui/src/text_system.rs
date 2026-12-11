@@ -414,6 +414,18 @@ impl TextSystem {
         Ok(result * font_size)
     }
 
+    /// The glyph of `ch` in a font, if the font has one.
+    pub fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+        self.platform_text_system.glyph_for_char(font_id, ch)
+    }
+
+    /// The last place before `before` (a UTF-8 index) where a word of `text` may break with a
+    /// hyphen by the patterns of `locale`; see [`PlatformTextSystem::hyphen_before`].
+    pub fn hyphen_before(&self, text: &str, before: usize, locale: &str) -> Option<usize> {
+        self.platform_text_system
+            .hyphen_before(text, before, locale)
+    }
+
     // Consider removing this?
     /// Returns the shaped layout width of for the given character, in the given font and size.
     pub fn layout_width(&self, font_id: FontId, font_size: Pixels, ch: char) -> Pixels {

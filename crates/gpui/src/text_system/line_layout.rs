@@ -377,6 +377,20 @@ impl LineLayout {
         max_lines: Option<usize>,
         scratch: &mut WrapScratch,
     ) -> SmallVec<[WrapBoundary; 1]> {
+        self.compute_wrap_boundaries_with(text, wrap_width, max_lines, scratch, None)
+    }
+
+    /// The wrap, with one step more when `hyphenation` is given: where a line overflows inside
+    /// a word, the word breaks at its last hyphen place whose part and hyphen still fit, and
+    /// the boundary is recorded in `hyphenation.breaks`.
+    fn compute_wrap_boundaries_with(
+        &self,
+        text: &str,
+        wrap_width: Pixels,
+        max_lines: Option<usize>,
+        scratch: &mut WrapScratch,
+        mut hyphenation: Option<&mut Hyphenation<'_>>,
+    ) -> SmallVec<[WrapBoundary; 1]> {
         let mut boundaries = SmallVec::new();
         let mut current_segment: Option<Range<usize>> = None;
         let mut last_candidate_ix = None;
@@ -456,7 +470,31 @@ impl LineLayout {
                     break;
                 }
 
-                if let Some(last_candidate_ix) = last_candidate_ix.take() {
+                let hyphen_place = hyphenation.as_deref_mut().and_then(|hyphenation| {
+                    let line_start = self.runs[last_boundary.run_ix]
+                        .glyphs
+                        .get(last_boundary.glyph_ix)
+                        .map_or(0, |glyph| glyph.index);
+                    let word_start = current_segment
+                        .as_ref()
+                        .map_or(line_start, |segment| segment.start)
+                        .max(line_start);
+                    let place = self.hyphen_place(
+                        text,
+                        index,
+                        word_start,
+                        (last_boundary, last_boundary_x),
+                        wrap_width,
+                        hyphenation,
+                    )?;
+                    hyphenation.breaks.push(place.0);
+                    Some(place)
+                });
+                if let Some((place, place_x)) = hyphen_place {
+                    last_candidate_ix = None;
+                    last_boundary = place;
+                    last_boundary_x = place_x;
+                } else if let Some(last_candidate_ix) = last_candidate_ix.take() {
                     last_boundary = last_candidate_ix;
                     last_boundary_x = last_candidate_x;
                 } else {
@@ -469,6 +507,89 @@ impl LineLayout {
 
         boundaries
     }
+}
+
+impl LineLayout {
+    /// Where the word overflowing at `index` breaks with a hyphen: the last place the patterns
+    /// allow after `word_start` that leaves two letters on each side and whose part and hyphen
+    /// fit in the line that starts at `line_start`; its boundary and x.
+    fn hyphen_place(
+        &self,
+        text: &str,
+        index: usize,
+        word_start: usize,
+        (line_start, line_start_x): (WrapBoundary, Pixels),
+        wrap_width: Pixels,
+        hyphenation: &Hyphenation<'_>,
+    ) -> Option<(WrapBoundary, Pixels)> {
+        let overflowing = text.get(index..)?.chars().next()?;
+        if !overflowing.is_alphabetic() {
+            return None;
+        }
+        let letters = |part: &str| part.chars().filter(|ch| ch.is_alphabetic()).count();
+        let mut before = index + overflowing.len_utf8();
+        while let Some(place) = (hyphenation.before)(before) {
+            if place <= word_start || place >= before || !text.is_char_boundary(place) {
+                return None;
+            }
+            before = place;
+            let right = text[place..]
+                .chars()
+                .take_while(|ch| ch.is_alphabetic())
+                .count();
+            if letters(&text[word_start..place]) < 2 || right < 2 {
+                continue;
+            }
+            let Some((at, x)) = self.glyph_starting_at(place) else {
+                continue;
+            };
+            if at <= line_start {
+                return None;
+            }
+            let Some((_, advance)) = (hyphenation.hyphen)(self.font_before(at)) else {
+                continue;
+            };
+            if x - line_start_x + advance <= wrap_width {
+                return Some((at, x));
+            }
+        }
+        None
+    }
+
+    /// The first glyph whose cluster starts at the byte `index`, and its x.
+    fn glyph_starting_at(&self, index: usize) -> Option<(WrapBoundary, Pixels)> {
+        self.runs.iter().enumerate().find_map(|(run_ix, run)| {
+            run.glyphs
+                .iter()
+                .position(|glyph| glyph.index == index)
+                .map(|glyph_ix| {
+                    (
+                        WrapBoundary { run_ix, glyph_ix },
+                        run.glyphs[glyph_ix].position.x,
+                    )
+                })
+        })
+    }
+
+    /// The font of the glyph painted just before `at`: the run a hyphen at `at` joins.
+    fn font_before(&self, at: WrapBoundary) -> FontId {
+        let run_ix = if at.glyph_ix == 0 {
+            at.run_ix.saturating_sub(1)
+        } else {
+            at.run_ix
+        };
+        self.runs[run_ix].font_id
+    }
+}
+
+/// Words broken with a hyphen at a line's end, for [`WrappedLineLayout::hyphenated`].
+struct Hyphenation<'a> {
+    /// The last place before a UTF-8 index where a word may break with a hyphen.
+    before: &'a dyn Fn(usize) -> Option<usize>,
+    /// The hyphen's glyph and advance in a font, if the font has one.
+    hyphen: &'a dyn Fn(FontId) -> Option<(GlyphId, Pixels)>,
+    /// The wrap boundaries that break a word, in order.
+    breaks: SmallVec<[WrapBoundary; 1]>,
 }
 
 /// A line of text that has been wrapped to fit a given width
@@ -621,6 +742,119 @@ impl WrappedLineLayout {
         spread.width += shift;
         justified.unwrapped_layout = Arc::new(spread);
         justified
+    }
+
+    /// This layout wrapped again at its wrap width with words broken by a hyphen where a word
+    /// would otherwise go down whole or be cut: `hyphen_before(before)` gives the last place a
+    /// word may break before a UTF-8 index (the platform's patterns for the text's language),
+    /// `hyphen(font)` the hyphen's glyph and advance in a font. A break leaves two letters on
+    /// each side. With no break taken the wrap is exactly the plain one.
+    ///
+    /// The hyphen becomes a glyph of the line it ends, in the font and at the byte index of the
+    /// letter before it, and every glyph after it moves right by its advance: painting,
+    /// hit testing and [`Self::justified`] (which keeps the hyphen's room) need nothing else.
+    pub fn hyphenated(
+        &self,
+        text: &str,
+        max_lines: Option<usize>,
+        hyphen_before: &dyn Fn(usize) -> Option<usize>,
+        hyphen: &dyn Fn(FontId) -> Option<(GlyphId, Pixels)>,
+    ) -> Self {
+        let Some(wrap_width) = self.wrap_width else {
+            return Self {
+                unwrapped_layout: self.unwrapped_layout.clone(),
+                wrap_boundaries: self.wrap_boundaries.clone(),
+                wrap_width: self.wrap_width,
+            };
+        };
+        let layout = &*self.unwrapped_layout;
+        let mut hyphenation = Hyphenation {
+            before: hyphen_before,
+            hyphen,
+            breaks: SmallVec::new(),
+        };
+        let boundaries = layout.compute_wrap_boundaries_with(
+            text,
+            wrap_width,
+            max_lines,
+            &mut WrapScratch::default(),
+            Some(&mut hyphenation),
+        );
+        if hyphenation.breaks.is_empty() {
+            return Self {
+                unwrapped_layout: self.unwrapped_layout.clone(),
+                wrap_boundaries: boundaries,
+                wrap_width: self.wrap_width,
+            };
+        }
+
+        let mut breaks = hyphenation.breaks.iter().copied().peekable();
+        let mut wraps = boundaries.iter().copied().peekable();
+        let mut wrap_boundaries = SmallVec::new();
+        let mut runs = Vec::with_capacity(layout.runs.len());
+        let mut shift = Pixels::ZERO;
+        let add_hyphen =
+            |glyphs: &mut ShapedGlyphs, font_id: FontId, at: &ShapedGlyph, shift: &mut Pixels| {
+                if let Some((id, advance)) = hyphen(font_id) {
+                    // The letter before's index, so the next line still starts at the break's
+                    // glyph for `x_for_index`, and the hyphen takes the letter's colour.
+                    let index = glyphs.last().map_or(at.index, |before| before.index);
+                    glyphs.push(ShapedGlyph {
+                        id,
+                        position: point(at.position.x + *shift, at.position.y),
+                        index,
+                        is_emoji: false,
+                    });
+                    *shift += advance;
+                }
+            };
+        for (run_ix, run) in layout.runs.iter().enumerate() {
+            let mut glyphs = ShapedGlyphs::with_capacity(run.glyphs.len() + 1);
+            for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
+                let at = WrapBoundary { run_ix, glyph_ix };
+                if glyph_ix > 0 && breaks.next_if_eq(&at).is_some() {
+                    add_hyphen(&mut glyphs, run.font_id, glyph, &mut shift);
+                }
+                if wraps.next_if_eq(&at).is_some() {
+                    wrap_boundaries.push(WrapBoundary {
+                        run_ix,
+                        glyph_ix: glyphs.len(),
+                    });
+                }
+                let mut glyph = glyph.clone();
+                glyph.position.x += shift;
+                glyphs.push(glyph);
+            }
+            // A break before the next run's first glyph ends this run with the hyphen.
+            let next_run_start = WrapBoundary {
+                run_ix: run_ix + 1,
+                glyph_ix: 0,
+            };
+            if let Some(next_glyph) = layout
+                .runs
+                .get(run_ix + 1)
+                .and_then(|next| next.glyphs.first())
+                && breaks.next_if_eq(&next_run_start).is_some()
+            {
+                add_hyphen(&mut glyphs, run.font_id, next_glyph, &mut shift);
+            }
+            runs.push(ShapedRun {
+                font_id: run.font_id,
+                glyphs,
+            });
+        }
+        Self {
+            unwrapped_layout: Arc::new(LineLayout {
+                font_size: layout.font_size,
+                width: layout.width + shift,
+                ascent: layout.ascent,
+                descent: layout.descent,
+                runs,
+                len: layout.len,
+            }),
+            wrap_boundaries,
+            wrap_width: self.wrap_width,
+        }
     }
 
     /// The index corresponding to a given position in this layout for the given line height.
@@ -1211,6 +1445,97 @@ mod tests {
         assert_eq!(line.position_for_index(4, line_height), Some(at(70., 0.)));
         assert_eq!(line.position_for_index(8, line_height), Some(at(20., 20.)));
         assert_eq!(line.size(line_height).width, px(80.));
+    }
+
+    /// With no hyphen place the wrap is the plain one, the same layout; with one ("wond-erful")
+    /// the word breaks there when the part and its hyphen fit, the hyphen a glyph of the first
+    /// line; when they do not fit the word goes down whole.
+    #[test]
+    fn a_word_breaks_at_a_hyphen_place_that_fits() {
+        let text = "ab wonderful";
+        let mut line = wrapped_at_80(text, 3);
+        let plain = line.unwrapped_layout.compute_wrap_boundaries(
+            text,
+            px(80.),
+            None,
+            &mut WrapScratch::default(),
+        );
+        line.wrap_boundaries = plain.clone();
+        let hyphen = |_: FontId| Some((GlyphId(45), px(10.)));
+        let at_7 = |before: usize| (before > 7).then_some(7);
+
+        let none = line.hyphenated(text, None, &|_| None, &hyphen);
+        assert_eq!(none.wrap_boundaries, plain);
+        assert!(Arc::ptr_eq(&none.unwrapped_layout, &line.unwrapped_layout));
+
+        let cut = line.hyphenated(text, None, &at_7, &hyphen);
+        let glyphs = &cut.unwrapped_layout.runs[0].glyphs;
+        assert_eq!(
+            cut.wrap_boundaries.as_slice(),
+            &[WrapBoundary {
+                run_ix: 0,
+                glyph_ix: 8
+            }]
+        );
+        assert_eq!(
+            (glyphs[7].id, glyphs[7].index, glyphs[7].position.x),
+            (GlyphId(45), 6, px(70.)),
+            "the hyphen after `wond`"
+        );
+        assert_eq!((glyphs[8].index, glyphs[8].position.x), (7, px(80.)));
+        assert_eq!(cut.unwrapped_layout.width, px(130.));
+        let line_height = px(20.);
+        assert_eq!(
+            cut.position_for_index(9, line_height),
+            Some(point(px(20.), line_height)),
+            "the next line starts at `e`"
+        );
+        assert_eq!(
+            cut.index_for_position(point(px(5.), px(25.)), line_height),
+            Ok(7)
+        );
+
+        // "wonder" fits the next line whole; at 80 px the part and a 20 px hyphen do not fit.
+        let text = "ab wonder";
+        let line = wrapped_at_80(text, 3);
+        let hyphen_10 = line.hyphenated(text, None, &at_7, &hyphen);
+        assert_eq!(hyphen_10.wrap_boundaries[0].glyph_ix, 8, "ab wond- / er");
+        let wide_hyphen = |_: FontId| Some((GlyphId(45), px(20.)));
+        let whole = line.hyphenated(text, None, &at_7, &wide_hyphen);
+        assert_eq!(
+            whole.wrap_boundaries.as_slice(),
+            &[WrapBoundary {
+                run_ix: 0,
+                glyph_ix: 3
+            }]
+        );
+        assert!(Arc::ptr_eq(&whole.unwrapped_layout, &line.unwrapped_layout));
+    }
+
+    /// A justified line ending in a hyphen keeps the hyphen's room: its last glyph, the hyphen,
+    /// ends at the wrap width.
+    #[test]
+    fn a_justified_line_keeps_its_hyphen() {
+        let text = "a b wonderful";
+        let mut line = wrapped_at_80(text, 4);
+        line.wrap_width = Some(px(100.));
+        let hyphen = |_: FontId| Some((GlyphId(45), px(10.)));
+        let cut = line.hyphenated(text, None, &|before| (before > 7).then_some(7), &hyphen);
+        assert_eq!(cut.wrap_boundaries[0].glyph_ix, 8, "a b won- / derful");
+        let justified = cut.justified(text);
+        let glyphs = &justified.unwrapped_layout.runs[0].glyphs;
+        assert_eq!(glyphs[7].id, GlyphId(45));
+        assert_eq!(glyphs[2].position.x, px(30.), "each inner space took 10 px");
+        assert_eq!(
+            glyphs[7].position.x + px(10.),
+            px(100.),
+            "the hyphen at the edge"
+        );
+        assert_eq!(
+            glyphs[8].position.x,
+            px(100.),
+            "the next line starts at the edge"
+        );
     }
 
     /// A line with no inner space, or none of the room left, is not spread; neither is an
