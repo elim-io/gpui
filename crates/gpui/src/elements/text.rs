@@ -764,6 +764,14 @@ impl TextMeasure {
             .log_err()
             .map(|lines| (lines, len))
             .unwrap_or_default();
+        let mut lines = lines;
+        if text_style.text_justify {
+            for line in lines.iter_mut() {
+                if !line.layout.wrap_boundaries.is_empty() {
+                    line.layout = Arc::new(line.layout.justified(&line.text));
+                }
+            }
+        }
 
         let mut size: Size<Pixels> = Size::default();
         for line in &lines {
@@ -1376,6 +1384,55 @@ impl Element for InteractiveText {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A justified text spreads each wrapped line but the last to the width it wraps at, and
+    /// an index past the widened space keeps its place on the line.
+    #[crate::test]
+    fn a_justified_text_spreads_its_wrapped_lines(cx: &mut crate::TestAppContext) {
+        use crate::{ParentElement as _, Styled as _, div, point, px, size};
+        let cx = cx.add_empty_window();
+        let mut draw = |width: Pixels, justify: bool| {
+            let text = StyledText::new("aa bb cc dd");
+            let layout = text.layout().clone();
+            cx.draw(point(px(0.), px(0.)), size(width, px(100.)), |_, _| {
+                let parent = div().w(width).child(text);
+                if justify {
+                    parent.text_justify()
+                } else {
+                    parent
+                }
+            });
+            layout
+        };
+        let glyph = draw(px(1000.), false)
+            .position_for_index(1)
+            .expect("one line")
+            .x;
+        let width = glyph * 7.5;
+        let plain = draw(width, false);
+        let justified = draw(width, true);
+        assert_eq!(
+            plain
+                .line_layout_for_index(0)
+                .map(|l| l.wrap_boundaries.len()),
+            Some(1)
+        );
+        let end_of_bb =
+            |layout: &TextLayout| layout.position_for_index(5).expect("on the first line");
+        assert_eq!(end_of_bb(&plain).x, glyph * 5.);
+        assert_eq!(end_of_bb(&justified).x, width, "bb ends at the right edge");
+        let last_line_step = justified.position_for_index(9).expect("on the last line").x
+            - justified.position_for_index(7).expect("on the last line").x;
+        assert!(
+            (last_line_step - glyph * 2.).abs() < px(0.01),
+            "the last line keeps its spacing: {last_line_step:?}"
+        );
+        assert_eq!(
+            justified.index_for_position(point(width - glyph * 0.5, px(1.))),
+            Ok(4),
+            "a point on the spread line hits its own glyph"
+        );
+    }
 
     #[crate::test]
     fn text_measurement_depends_only_on_its_inputs(cx: &mut crate::TestAppContext) {

@@ -17,7 +17,7 @@ use std::{
 use super::LineWrapper;
 
 /// A laid out and styled line of text
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct LineLayout {
     /// The font size for this line
     pub font_size: Pixels,
@@ -538,6 +538,89 @@ impl WrappedLineLayout {
     /// The runs in this layout, sans wrapping
     pub fn runs(&self) -> &[ShapedRun] {
         &self.unwrapped_layout.runs
+    }
+
+    /// This layout justified: each wrapped line but the last fills the wrap width, the room
+    /// left before its trailing spaces shared among the spaces within it. A line with no inner
+    /// space, or no room left, keeps its width. `text` is the shaped text.
+    ///
+    /// Every glyph after a widened space moves right, the following lines' glyphs too, so the
+    /// unwrapped layout stays one line whose wrap boundaries start each line where the line
+    /// before it ends: hit testing, caret positions and painting need nothing else.
+    pub fn justified(&self, text: &str) -> Self {
+        let mut justified = Self {
+            unwrapped_layout: self.unwrapped_layout.clone(),
+            wrap_boundaries: self.wrap_boundaries.clone(),
+            wrap_width: self.wrap_width,
+        };
+        let Some(wrap_width) = self.wrap_width else {
+            return justified;
+        };
+        if self.wrap_boundaries.is_empty() {
+            return justified;
+        }
+        let layout = &*self.unwrapped_layout;
+        let flat: Vec<WrapBoundary> = layout
+            .runs
+            .iter()
+            .enumerate()
+            .flat_map(|(run_ix, run)| {
+                (0..run.glyphs.len()).map(move |glyph_ix| WrapBoundary { run_ix, glyph_ix })
+            })
+            .collect();
+        let glyph = |at: WrapBoundary| &layout.runs[at.run_ix].glyphs[at.glyph_ix];
+        let is_space = |at: WrapBoundary| {
+            text.get(glyph(at).index..)
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(|ch| ch == ' ' || ch == '\u{a0}')
+        };
+
+        // The step each inner space of a line widens by, by the space's place in `flat`.
+        let mut steps: FxHashMap<usize, Pixels> = FxHashMap::default();
+        let mut line_start = 0;
+        let mut line_start_x = Pixels::ZERO;
+        for boundary in &self.wrap_boundaries {
+            let Some(line_end) = flat[line_start..]
+                .iter()
+                .position(|at| at == boundary)
+                .map(|ix| line_start + ix)
+            else {
+                return justified;
+            };
+            let mut content_end = line_end;
+            while content_end > line_start && is_space(flat[content_end - 1]) {
+                content_end -= 1;
+            }
+            let room = wrap_width - (glyph(flat[content_end]).position.x - line_start_x);
+            let spaces: Vec<usize> = (line_start + 1..content_end)
+                .filter(|&ix| is_space(flat[ix]))
+                .collect();
+            if !spaces.is_empty() && room > Pixels::ZERO {
+                let step = room / spaces.len() as f32;
+                steps.extend(spaces.into_iter().map(|ix| (ix, step)));
+            }
+            line_start = line_end;
+            line_start_x = glyph(flat[line_end]).position.x;
+        }
+        if steps.is_empty() {
+            return justified;
+        }
+
+        let mut spread = (*self.unwrapped_layout).clone();
+        let mut shift = Pixels::ZERO;
+        let mut ix = 0;
+        for run in &mut spread.runs {
+            for position in run.glyphs.positions_mut() {
+                position.x += shift;
+                if let Some(step) = steps.get(&ix) {
+                    shift += *step;
+                }
+                ix += 1;
+            }
+        }
+        spread.width += shift;
+        justified.unwrapped_layout = Arc::new(spread);
+        justified
     }
 
     /// The index corresponding to a given position in this layout for the given line height.
@@ -1066,6 +1149,90 @@ impl AsCacheKeyRef for CacheKeyRef<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// "aa bb cc dd" at 10 px a glyph, wrapped after "aa bb " at 80 px.
+    fn wrapped_at_80(text: &str, wrap_after: usize) -> WrappedLineLayout {
+        WrappedLineLayout {
+            unwrapped_layout: Arc::new(LineLayout {
+                font_size: px(16.),
+                width: px(10. * text.len() as f32),
+                ascent: px(12.),
+                descent: px(4.),
+                runs: vec![ShapedRun {
+                    font_id: FontId(0),
+                    glyphs: (0..text.len())
+                        .map(|index| ShapedGlyph {
+                            id: GlyphId(0),
+                            position: point(px(10. * index as f32), px(0.)),
+                            index,
+                            is_emoji: false,
+                        })
+                        .collect(),
+                }],
+                len: text.len(),
+            }),
+            wrap_boundaries: SmallVec::from_slice(&[WrapBoundary {
+                run_ix: 0,
+                glyph_ix: wrap_after,
+            }]),
+            wrap_width: Some(px(80.)),
+        }
+    }
+
+    /// The first line's one inner space takes the 30 px left, so "bb" ends at the right edge;
+    /// the last line moves along whole; points and indices map through the spread line.
+    #[test]
+    fn a_justified_line_fills_its_width() {
+        let text = "aa bb cc dd";
+        let line = wrapped_at_80(text, 6).justified(text);
+        let x = |ix: usize| line.unwrapped_layout.runs[0].glyphs[ix].position.x;
+        assert_eq!((x(0), x(1), x(2)), (px(0.), px(10.), px(20.)));
+        assert_eq!(
+            (x(3), x(4), x(5)),
+            (px(60.), px(70.), px(80.)),
+            "bb at the edge"
+        );
+        assert_eq!(
+            (x(6), x(9)),
+            (px(90.), px(120.)),
+            "the last line moved along"
+        );
+        assert_eq!(line.unwrapped_layout.width, px(140.));
+        let line_height = px(20.);
+        let at = |x: f32, y: f32| point(px(x), px(y));
+        assert_eq!(line.index_for_position(at(65., 5.), line_height), Ok(3));
+        assert_eq!(line.index_for_position(at(45., 5.), line_height), Ok(2));
+        assert_eq!(line.index_for_position(at(85., 5.), line_height), Ok(5));
+        assert_eq!(
+            line.closest_index_for_position(at(79., 5.), line_height),
+            Ok(5)
+        );
+        assert_eq!(line.index_for_position(at(5., 25.), line_height), Ok(6));
+        assert_eq!(line.position_for_index(4, line_height), Some(at(70., 0.)));
+        assert_eq!(line.position_for_index(8, line_height), Some(at(20., 20.)));
+        assert_eq!(line.size(line_height).width, px(80.));
+    }
+
+    /// A line with no inner space, or none of the room left, is not spread; neither is an
+    /// unwrapped line.
+    #[test]
+    fn a_line_without_inner_space_keeps_its_width() {
+        let unchanged = |text: &str, wrap_after: usize| {
+            let line = wrapped_at_80(text, wrap_after);
+            Arc::ptr_eq(
+                &line.justified(text).unwrapped_layout,
+                &line.unwrapped_layout,
+            )
+        };
+        assert!(unchanged("aaaaaaa bb", 8), "no inner space");
+        assert!(unchanged("aa bbbbbb cc", 10), "no room left");
+        let mut unwrapped = wrapped_at_80("aa bb cc dd", 6);
+        unwrapped.wrap_boundaries.clear();
+        assert!(Arc::ptr_eq(
+            &unwrapped.justified("aa bb cc dd").unwrapped_layout,
+            &unwrapped.unwrapped_layout
+        ));
+    }
     use crate::{GlyphId, NoopTextSystem, TextRun, TextSystem, WindowTextSystem, font};
 
     #[test]

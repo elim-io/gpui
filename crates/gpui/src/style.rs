@@ -478,6 +478,11 @@ pub struct TextStyle {
     /// How the text should be aligned within the element
     pub text_align: TextAlign,
 
+    /// Both edges straight: each wrapped line but a paragraph's last spreads its spaces to the
+    /// wrap width. A field beside `text_align` rather than a `TextAlign` variant, so a match on
+    /// `TextAlign` elsewhere stays exhaustive.
+    pub text_justify: bool,
+
     /// The number of lines to display before truncating the text
     pub line_clamp: Option<usize>,
 }
@@ -500,6 +505,7 @@ impl Default for TextStyle {
             white_space: WhiteSpace::Normal,
             text_overflow: None,
             text_align: TextAlign::default(),
+            text_justify: false,
             line_clamp: None,
         }
     }
