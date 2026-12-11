@@ -1442,6 +1442,31 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Mark this element as disabled for assistive technology.
+    ///
+    /// A disabled element lists no `Click` action, and a press by assistive
+    /// technology on it reaches no click listener. Pointer and keyboard input
+    /// are not blocked; the element's own handlers decide those.
+    fn aria_disabled(mut self, disabled: bool) -> Self {
+        self.interactivity().aria.disabled = disabled;
+        self
+    }
+
+    /// Mark this element as modal for assistive technology (`AXModal` on
+    /// macOS): a dialog that holds the user until it is answered.
+    fn aria_modal(mut self, modal: bool) -> Self {
+        self.interactivity().aria.modal = modal;
+        self
+    }
+
+    /// Set the class name of this element. Assistive technology does not
+    /// announce it; tests, tree dumps and automation read it (a design system
+    /// writes its component's name here).
+    fn aria_class_name(mut self, class_name: impl Into<SharedString>) -> Self {
+        self.interactivity().aria.class_name = Some(class_name.into());
+        self
+    }
+
     /// Set the expanded state for this element.
     fn aria_expanded(mut self, expanded: bool) -> Self {
         self.interactivity().aria.expanded = Some(expanded);
@@ -2198,6 +2223,7 @@ pub(crate) struct AriaProperties {
     pub(crate) description: Option<SharedString>,
     pub(crate) keyshortcuts: Option<SharedString>,
     pub(crate) selected: Option<bool>,
+    pub(crate) disabled: bool,
     pub(crate) expanded: Option<bool>,
     pub(crate) toggled: Option<accesskit::Toggled>,
     pub(crate) numeric_value: Option<f64>,
@@ -2214,6 +2240,8 @@ pub(crate) struct AriaProperties {
     pub(crate) column_index: Option<usize>,
     pub(crate) row_count: Option<usize>,
     pub(crate) column_count: Option<usize>,
+    pub(crate) modal: bool,
+    pub(crate) class_name: Option<SharedString>,
 }
 
 /// The interactivity struct. Powers all of the general-purpose
@@ -2655,6 +2683,31 @@ impl Interactivity {
                     tab_group = self.tab_index;
                 }
 
+                // A press by assistive technology calls the click listeners as Enter
+                // on the focused element does (a keyboard click with the element's
+                // bounds), not a synthesized mouse click at the node's centre, which
+                // hit testing would send to whatever covers that point (an overlay,
+                // a scrolled-out row's neighbour). `paint_mouse_listeners` takes the
+                // listeners, so they are cloned here. A disabled element takes the
+                // press and does nothing with it. An element's own `Click` listener
+                // (`on_a11y_action`) wins over both.
+                let a11y_press = (window.a11y.is_active()
+                    && global_id.is_some()
+                    && !self
+                        .a11y_action_listeners
+                        .iter()
+                        .any(|(action, _)| *action == accesskit::Action::Click))
+                .then(|| {
+                    if self.aria.disabled {
+                        Some(Vec::new())
+                    } else if self.click_listeners.is_empty() {
+                        None
+                    } else {
+                        Some(self.click_listeners.clone())
+                    }
+                })
+                .flatten();
+
                 window.with_element_opacity(style.opacity, |window| {
                     style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
                         window.with_text_style(style.text_style().cloned(), |window| {
@@ -2713,15 +2766,29 @@ impl Interactivity {
 
                                         if window.a11y.is_active() {
                                             if let Some(global_id) = global_id {
-                                                if !self.a11y_action_listeners.is_empty() {
-                                                    let node_id = global_id.accesskit_node_id();
-                                                    for (action, listener) in
-                                                        self.a11y_action_listeners.drain(..)
-                                                    {
-                                                        window.on_a11y_action(
-                                                            node_id, action, listener,
-                                                        );
-                                                    }
+                                                let node_id = global_id.accesskit_node_id();
+                                                for (action, listener) in
+                                                    self.a11y_action_listeners.drain(..)
+                                                {
+                                                    window
+                                                        .on_a11y_action(node_id, action, listener);
+                                                }
+                                                if let Some(listeners) = a11y_press {
+                                                    window.on_a11y_action(
+                                                        node_id,
+                                                        accesskit::Action::Click,
+                                                        move |_, window, cx| {
+                                                            let event = ClickEvent::Keyboard(
+                                                                KeyboardClickEvent {
+                                                                    button: KeyboardButton::Enter,
+                                                                    bounds,
+                                                                },
+                                                            );
+                                                            for listener in &listeners {
+                                                                listener(&event, window, cx);
+                                                            }
+                                                        },
+                                                    );
                                                 }
                                             }
                                         }
@@ -3689,6 +3756,9 @@ impl Interactivity {
         if let Some(selected) = self.aria.selected {
             node.set_selected(selected);
         }
+        if self.aria.disabled {
+            node.set_disabled();
+        }
         if let Some(expanded) = self.aria.expanded {
             node.set_expanded(expanded);
         }
@@ -3737,7 +3807,13 @@ impl Interactivity {
         if let Some(count) = self.aria.column_count {
             node.set_column_count(count);
         }
-        if !self.click_listeners.is_empty() {
+        if self.aria.modal {
+            node.set_modal();
+        }
+        if let Some(class_name) = &self.aria.class_name {
+            node.set_class_name(class_name.to_string());
+        }
+        if !self.click_listeners.is_empty() && !self.aria.disabled {
             node.add_action(accesskit::Action::Click);
         }
         if self.tracked_focus_handle.is_some() || self.focusable {

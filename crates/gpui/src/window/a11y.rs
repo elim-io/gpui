@@ -299,6 +299,12 @@ impl A11y {
     pub(crate) fn debug_tree_json(&self) -> Option<String> {
         self.debug.to_json()
     }
+
+    /// The last frame's whole tree, as sent to the adapter.
+    #[cfg(test)]
+    pub(crate) fn last_tree(&self) -> Option<&TreeUpdate> {
+        self.debug.last_tree_update()
+    }
 }
 
 /// Builder API for synthetic children. See the docs for
@@ -634,6 +640,9 @@ impl A11yNodeBuilder {
         update
     }
 }
+
+#[cfg(test)]
+mod element_tests;
 
 #[cfg(test)]
 mod tests {
