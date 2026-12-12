@@ -26,7 +26,7 @@ use core_foundation_sys::number::{CFBooleanGetValue, CFBooleanRef};
 use core_graphics::display::CGDirectDisplayID;
 use ctor::ctor;
 use futures::channel::oneshot;
-use gpui_platform_apple::display_link::DisplayLinkFrames;
+use gpui_platform_apple::display_link::{DisplayLinkFrames, Wake};
 use gpui_util::ResultExt;
 use objc2::{
     AnyThread, MainThreadMarker, Message, class, msg_send,
@@ -2354,15 +2354,18 @@ impl PlatformWindow for MacWindow {
     // a present, so a paused view link must resume here too.
     fn schedule_frame(&self) {
         if let Some(view_link) = &self.2 {
-            view_link.wake();
+            let executor = self.0.lock().foreground_executor.clone();
+            wake_view_link(view_link, &Rc::downgrade(&self.0), &executor);
         }
     }
 
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
         let view_link = Rc::downgrade(self.2.as_ref()?);
+        let window_state = Rc::downgrade(&self.0);
+        let executor = self.0.lock().foreground_executor.clone();
         Some(Rc::new(move || {
             if let Some(view_link) = view_link.upgrade() {
-                view_link.wake();
+                wake_view_link(&view_link, &window_state, &executor);
             }
         }))
     }
@@ -4005,6 +4008,33 @@ extern "C" fn step(view: *mut c_void) {
         });
         window_state.lock().request_frame_callback = Some(callback);
         native_views::check_pointer_after_frame(&window_state);
+    }
+}
+
+/// Wakes a window's view link for new work. A frame asked for long after the last one is drawn
+/// on the main run loop's next turn and leaves the link paused: a link resumed for one frame
+/// keeps waking the process for about ten refreshes after it pauses again.
+fn wake_view_link(
+    view_link: &DisplayLinkFrames,
+    window_state: &Weak<Mutex<MacWindowState>>,
+    executor: &ForegroundExecutor,
+) {
+    if view_link.wake() == Wake::Lone {
+        let window_state = window_state.clone();
+        executor
+            .spawn(async move {
+                let Some(window_state) = window_state.upgrade() else {
+                    return;
+                };
+                let owed = match &window_state.lock().frame_source {
+                    FrameSource::View(frames) => frames.lone_frame_owed(),
+                    FrameSource::DisplayLink(_) => false,
+                };
+                if owed {
+                    display_link_frame(&window_state);
+                }
+            })
+            .detach();
     }
 }
 
