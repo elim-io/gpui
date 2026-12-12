@@ -714,7 +714,6 @@ struct MacWindowState {
     select_next_tab_callback: Option<Box<dyn FnMut()>>,
     select_previous_tab_callback: Option<Box<dyn FnMut()>>,
     toggle_tab_bar_callback: Option<Box<dyn FnMut()>>,
-    activated_least_once: bool,
     closed: Arc<AtomicBool>,
     accesskit_adapter: Option<accesskit_macos::SubclassingAdapter>,
     /// The adapter gave a client the window's tree: from then on the window's
@@ -1231,7 +1230,6 @@ impl MacWindow {
                     select_next_tab_callback: None,
                     select_previous_tab_callback: None,
                     toggle_tab_bar_callback: None,
-                    activated_least_once: false,
                     closed: Arc::new(AtomicBool::new(false)),
                     accesskit_adapter: None,
                     a11y_active: Arc::new(AtomicBool::new(false)),
@@ -2427,7 +2425,6 @@ impl PlatformWindow for MacWindow {
             "last_reported_visibility": state
                 .last_visibility
                 .map(|visibility| format!("{visibility:?}")),
-            "activated_at_least_once": state.activated_least_once,
             "cursor": {
                 "cached_style": state.cursor_style,
                 "cached_visible": state.cursor_visible.load(Ordering::Relaxed),
@@ -3829,34 +3826,31 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
         events.raise();
     }
 
-    // When a window becomes active, trigger an immediate synchronous frame request to prevent
-    // tab flicker when switching between windows in native tabs mode.
-    //
-    // This is only done on subsequent activations (not the first) to ensure the initial focus
-    // path is properly established. Without this guard, the focus state would remain unset until
-    // the first mouse click, causing keybindings to be non-functional.
+    // When a window becomes key, its frame is drawn now, synchronously, so it reaches the screen with
+    // the window rather than a display link tick later, and native tabs do not flicker. Upstream drew
+    // it only from a window's second activation on (zed#39467: a frame drawn at the first focus left
+    // the focus path unset until the first click). Here the activation callback below redraws whenever
+    // the window's active state changed, so that next frame sets the focus path; and a window shown
+    // key for the first time (a panel opened hidden, at its first show) draws at once as every later
+    // show does. A window shown key at its open draws its first frame from `open_window`, before gpui
+    // installs the frame callback, so nothing changes for it.
     if selector == sel!(windowDidBecomeKey:) && is_active {
         let window_state = unsafe { get_window_state(this) };
         let mut lock = window_state.lock();
+        if let Some(mut callback) = lock.request_frame_callback.take() {
+            lock.renderer.set_presents_with_transaction(true);
+            lock.stop_display_link();
+            drop(lock);
+            callback(RequestFrameOptions {
+                signal_at,
+                signal_source: FrameRequestSource::NativeCallback,
+                ..Default::default()
+            });
 
-        if lock.activated_least_once {
-            if let Some(mut callback) = lock.request_frame_callback.take() {
-                lock.renderer.set_presents_with_transaction(true);
-                lock.stop_display_link();
-                drop(lock);
-                callback(RequestFrameOptions {
-                    signal_at,
-                    signal_source: FrameRequestSource::NativeCallback,
-                    ..Default::default()
-                });
-
-                let mut lock = window_state.lock();
-                lock.request_frame_callback = Some(callback);
-                lock.renderer.set_presents_with_transaction(false);
-                lock.start_display_link();
-            }
-        } else {
-            lock.activated_least_once = true;
+            let mut lock = window_state.lock();
+            lock.request_frame_callback = Some(callback);
+            lock.renderer.set_presents_with_transaction(false);
+            lock.start_display_link();
         }
     }
 
