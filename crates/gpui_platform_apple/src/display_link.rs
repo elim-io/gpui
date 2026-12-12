@@ -241,10 +241,15 @@ impl FrameDemand {
         }
     }
 
-    /// A frame ended: whether the link pauses.
-    fn end_frame(&self) -> bool {
+    /// A frame ended: whether the link pauses. A frame that leaves the link paused (a lone one, or
+    /// the tick that pauses it) lets the next input draw at once: no tick will begin to allow it.
+    fn end_frame(&self, paused: bool) -> bool {
         self.in_frame.set(false);
-        self.should_pause_after_frame()
+        let pause = paused || self.should_pause_after_frame();
+        if pause {
+            self.presented.set(false);
+        }
+        pause
     }
 
     fn should_pause_after_frame(&self) -> bool {
@@ -342,7 +347,7 @@ impl DisplayLinkFrames {
     /// Ends a frame (a tick's or a lone one's), pausing the link if GPUI neither
     /// presented nor asked for another frame while it ran. Returns whether it paused.
     pub fn end_frame(&self) -> bool {
-        let pause = self.demand.end_frame();
+        let pause = self.demand.end_frame(self.link.borrow().is_paused());
         if pause {
             self.link.borrow().set_paused(true);
         }
@@ -465,17 +470,24 @@ mod tests {
             Wake::Resume,
             "work asked for after a frame's present (an animation's next frame) runs the link"
         );
-        assert!(!demand.end_frame(), "the frame presented");
+        assert!(!demand.end_frame(false), "the frame presented");
 
         demand.begin_frame(t0 + Duration::from_millis(16));
-        assert!(demand.end_frame(), "an idle tick pauses the link");
+        assert!(demand.end_frame(false), "an idle tick pauses the link");
         assert_eq!(
             demand.wake_paused(t0 + TOGETHER + Duration::from_millis(16)),
             Wake::Lone,
             "a blink after the last frame's start by TOGETHER or more is a lone frame"
         );
         assert!(demand.lone.get());
+        demand.active.set(true);
         demand.begin_frame(t0 + Duration::from_millis(400));
         assert!(!demand.lone.get(), "the lone frame began");
+        demand.presented.set(true);
+        assert!(demand.end_frame(true), "the link stays paused");
+        assert!(
+            demand.can_draw_early(),
+            "a key after a lone frame draws at once: no tick will begin to allow it"
+        );
     }
 }
