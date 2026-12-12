@@ -3628,10 +3628,53 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
     } else {
         lock.stop_display_link();
     }
+    let visible = lock
+        .native_window()
+        .occlusionState()
+        .contains(NSWindowOcclusionState::Visible);
     drop(lock);
+    if visible {
+        present_again(&window_state);
+    }
     // The only visibility source: AppKit posts this for covering, minimizing,
     // hiding, Space switches, and display sleep alike.
     report_visibility(&window_state);
+}
+
+/// A window that became visible presents its frame again, on the next turn of the main run loop
+/// (AppKit can post the occlusion change while GPUI updates a window). A frame presented in
+/// AppKit's transaction before the window stood on screen can be lost: a kept panel drawn at its
+/// first activation, then refit to its contents in the same moment, showed that first frame
+/// stretched over the taller window, and nothing drew it again.
+fn present_again(window_state: &Rc<Mutex<MacWindowState>>) {
+    let executor = window_state.lock().foreground_executor.clone();
+    let window_state = Rc::downgrade(window_state);
+    executor
+        .spawn(async move {
+            let Some(window_state) = window_state.upgrade() else {
+                return;
+            };
+            let mut lock = window_state.lock();
+            if !lock
+                .native_window()
+                .occlusionState()
+                .contains(NSWindowOcclusionState::Visible)
+            {
+                return;
+            }
+            let Some(mut callback) = lock.request_frame_callback.take() else {
+                return;
+            };
+            drop(lock);
+            callback(RequestFrameOptions {
+                require_presentation: true,
+                signal_source: FrameRequestSource::NativeCallback,
+                ..Default::default()
+            });
+            window_state.lock().request_frame_callback = Some(callback);
+            native_views::check_pointer_after_frame(&window_state);
+        })
+        .detach();
 }
 
 /// Replaces the view's `CADisplayLink` when its window becomes visible.
