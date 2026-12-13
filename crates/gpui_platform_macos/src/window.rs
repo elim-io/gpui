@@ -715,7 +715,6 @@ struct MacWindowState {
     select_next_tab_callback: Option<Box<dyn FnMut()>>,
     select_previous_tab_callback: Option<Box<dyn FnMut()>>,
     toggle_tab_bar_callback: Option<Box<dyn FnMut()>>,
-    activated_least_once: bool,
     closed: Arc<AtomicBool>,
     accesskit_adapter: Option<accesskit_macos::SubclassingAdapter>,
     // The parent window if this window is a sheet (Dialog kind)
@@ -1235,7 +1234,6 @@ impl MacWindow {
                     select_next_tab_callback: None,
                     select_previous_tab_callback: None,
                     toggle_tab_bar_callback: None,
-                    activated_least_once: false,
                     closed: Arc::new(AtomicBool::new(false)),
                     accesskit_adapter: None,
                     sheet_parent: None,
@@ -2395,7 +2393,6 @@ impl PlatformWindow for MacWindow {
             "last_reported_visibility": state
                 .last_visibility
                 .map(|visibility| format!("{visibility:?}")),
-            "activated_at_least_once": state.activated_least_once,
             "cursor": {
                 "cached_style": state.cursor_style,
                 "cached_visible": state.cursor_visible.load(Ordering::Relaxed),
@@ -3599,34 +3596,30 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
         events.raise();
     }
 
-    // When a window becomes active, trigger an immediate synchronous frame request to prevent
-    // tab flicker when switching between windows in native tabs mode.
-    //
-    // This is only done on subsequent activations (not the first) to ensure the initial focus
-    // path is properly established. Without this guard, the focus state would remain unset until
-    // the first mouse click, causing keybindings to be non-functional.
+    // When a window becomes key, its frame is drawn now, synchronously, so it reaches the screen with
+    // the window rather than a display link tick later, and native tabs do not flicker. This is done
+    // at the first activation too: a window opened hidden and shown later (a panel kept for reuse)
+    // draws at once at its first show, as at every later one. The activation callback spawned below
+    // refreshes the window after it reports the window active, so the frame after this one sets the
+    // focus path (the reason for #39467's first-activation guard). A window shown key at its open
+    // becomes key before gpui installs the frame callback, so nothing changes for it.
     if selector == sel!(windowDidBecomeKey:) && is_active {
         let window_state = unsafe { get_window_state(this) };
         let mut lock = window_state.lock();
+        if let Some(mut callback) = lock.request_frame_callback.take() {
+            lock.renderer.set_presents_with_transaction(true);
+            lock.stop_display_link();
+            drop(lock);
+            callback(RequestFrameOptions {
+                signal_at,
+                signal_source: FrameRequestSource::NativeCallback,
+                ..Default::default()
+            });
 
-        if lock.activated_least_once {
-            if let Some(mut callback) = lock.request_frame_callback.take() {
-                lock.renderer.set_presents_with_transaction(true);
-                lock.stop_display_link();
-                drop(lock);
-                callback(RequestFrameOptions {
-                    signal_at,
-                    signal_source: FrameRequestSource::NativeCallback,
-                    ..Default::default()
-                });
-
-                let mut lock = window_state.lock();
-                lock.request_frame_callback = Some(callback);
-                lock.renderer.set_presents_with_transaction(false);
-                lock.start_display_link();
-            }
-        } else {
-            lock.activated_least_once = true;
+            let mut lock = window_state.lock();
+            lock.request_frame_callback = Some(callback);
+            lock.renderer.set_presents_with_transaction(false);
+            lock.start_display_link();
         }
     }
 
