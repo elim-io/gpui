@@ -1946,8 +1946,12 @@ impl PlatformWindow for MacWindow {
                 }
                 lock.native_window
             };
+            // a panel, or a window above the normal level (Euler's sheet is a standard window at the floating level
+            // over the front app): it stands over the front app's windows, so the pointer over it is its own; a
+            // background app's normal window leaves the cursor to the front app
             let panel: Bool = msg_send![window, isKindOfClass: class!(NSPanel)];
-            if !panel.as_bool() {
+            let level: NSInteger = msg_send![window, level];
+            if !panel.as_bool() && level <= 0 {
                 return false;
             }
             // Only while this window is the one under the pointer.
