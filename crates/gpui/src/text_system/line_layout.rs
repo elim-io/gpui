@@ -523,12 +523,20 @@ impl LineLayout {
         hyphenation: &Hyphenation<'_>,
     ) -> Option<(WrapBoundary, Pixels)> {
         let overflowing = text.get(index..)?.chars().next()?;
+        let dbg = text.chars().any(|c| ('\u{400}'..='\u{4ff}').contains(&c));
+        if dbg {
+            eprintln!("HY enter index={index} word_start={word_start} ch={overflowing:?} line_start={line_start:?}");
+        }
         if !overflowing.is_alphabetic() {
             return None;
         }
         let letters = |part: &str| part.chars().filter(|ch| ch.is_alphabetic()).count();
         let mut before = index + overflowing.len_utf8();
         while let Some(place) = (hyphenation.before)(before) {
+            if dbg {
+                let g = self.glyph_starting_at(place);
+                eprintln!("HY place={place} before={before} glyph={g:?} hyphen={:?}", g.map(|(at, _)| (hyphenation.hyphen)(self.font_before(at))));
+            }
             if place <= word_start || place >= before || !text.is_char_boundary(place) {
                 return None;
             }
@@ -1510,6 +1518,52 @@ mod tests {
             }]
         );
         assert!(Arc::ptr_eq(&whole.unwrapped_layout, &line.unwrapped_layout));
+    }
+
+    /// A Cyrillic word breaks as a Latin one: a glyph a letter of two bytes, the place a byte index.
+    #[test]
+    fn a_cyrillic_word_breaks_at_its_hyphen_place() {
+        let text = "аб чудесный";
+        let glyphs: Vec<ShapedGlyph> = text
+            .char_indices()
+            .enumerate()
+            .map(|(n, (index, _))| ShapedGlyph {
+                id: GlyphId(0),
+                position: point(px(10. * n as f32), px(0.)),
+                index,
+                is_emoji: false,
+            })
+            .collect();
+        let n = glyphs.len();
+        let layout = LineLayout {
+            font_size: px(16.),
+            width: px(10. * n as f32),
+            ascent: px(12.),
+            descent: px(4.),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs: glyphs.into_iter().collect(),
+            }],
+            len: text.len(),
+        };
+        let line = WrappedLineLayout {
+            unwrapped_layout: Arc::new(layout),
+            wrap_boundaries: SmallVec::new(),
+            wrap_width: Some(px(80.)),
+        };
+        // "чуде|сный": the place after the fourth letter of the word
+        let place = text.find("сный").unwrap();
+        let before = move |b: usize| (b > place).then_some(place);
+        let hyphen = |_: FontId| Some((GlyphId(45), px(10.)));
+        let cut = line.hyphenated(text, None, &before, &hyphen);
+        assert_eq!(
+            cut.wrap_boundaries.as_slice(),
+            &[WrapBoundary {
+                run_ix: 0,
+                glyph_ix: 8
+            }],
+            "аб чуде- / сный"
+        );
     }
 
     /// A justified line ending in a hyphen keeps the hyphen's room: its last glyph, the hyphen,
