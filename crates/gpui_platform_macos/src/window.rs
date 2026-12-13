@@ -410,6 +410,27 @@ pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
                 invalidateCursorRectsForView: window_state.native_view.as_ptr()
             ];
         }
+        // AppKit applies a cursor rect only as the pointer enters it: a window shown or made key under a pointer that
+        // rests there (Euler's sheet by its hotkey) kept the arrow (esteem-apps ELIM-1824), so the cursor is set
+        // here while it is not the asked one and this window is the one under the pointer
+        if native_views::native_view_sets_cursor(&window_state) {
+            return;
+        }
+        let want = native_cursor(style);
+        let current: *mut AnyObject = msg_send![class!(NSCursor), currentCursor];
+        if current == want {
+            return;
+        }
+        let at: NSPoint = msg_send![class!(NSEvent), mouseLocation];
+        let under: NSInteger = msg_send![
+            class!(NSWindow),
+            windowNumberAtPoint: at,
+            belowWindowWithWindowNumber: 0 as NSInteger
+        ];
+        let own: NSInteger = msg_send![window_state.native_window, windowNumber];
+        if under == own {
+            let _: () = msg_send![want, set];
+        }
     }
 }
 
@@ -3153,24 +3174,6 @@ extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
 
         let bounds: NSRect = msg_send![this, bounds];
         let _: () = msg_send![this, addCursorRect: bounds, cursor: cursor];
-
-        // AppKit applies a cursor rect when the pointer enters it: a key window that appears or changes its rect
-        // under a pointer already there (Euler's sheet by its hotkey) kept the arrow until the pointer left and came
-        // back (esteem-apps ELIM-1824), so it is applied here as an entry would
-        let window: *mut AnyObject = msg_send![this, window];
-        if !window.is_null() {
-            let key: Bool = msg_send![window, isKeyWindow];
-            let at: NSPoint = msg_send![window, mouseLocationOutsideOfEventStream];
-            let local: NSPoint =
-                msg_send![this, convertPoint: at, fromView: std::ptr::null_mut::<AnyObject>()];
-            let inside = local.x >= bounds.origin.x
-                && local.y >= bounds.origin.y
-                && local.x < bounds.origin.x + bounds.size.width
-                && local.y < bounds.origin.y + bounds.size.height;
-            if key.as_bool() && inside {
-                let _: () = msg_send![cursor, set];
-            }
-        }
     }
 }
 
