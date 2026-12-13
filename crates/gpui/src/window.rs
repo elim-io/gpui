@@ -6601,7 +6601,8 @@ impl Window {
         if self.is_window_hovered() {
             cx.platform.set_cursor_style(style);
         }
-        self.platform_window.set_cursor_style_unfocused(style);
+        let done = self.platform_window.set_cursor_style_unfocused(style);
+        eprintln!("CUR2 style={style:?} hovered={} done={done} pos={:?}", self.is_window_hovered(), self.mouse_position);
     }
 
     /// Dispatch a given keystroke as though the user had typed it.
