@@ -515,6 +515,7 @@ impl LineWrapper {
     pub(crate) fn break_indices(text: &str) -> impl Iterator<Item = usize> {
         icu_segmenter::LineSegmenter::new_for_non_complex_scripts(Default::default())
             .segment_str(text)
+            .filter(move |&ix| !follows_word_initial_hyphen(text, ix))
     }
 
     #[inline(always)]
@@ -534,6 +535,21 @@ impl LineWrapper {
             .map(|character| self.width_for_char(character))
             .sum()
     }
+}
+
+/// Whether `ix` falls right after a hyphen that begins a word and right before a letter, as in
+/// "and -|ous". Unicode's LB20a forbids a break there (the suffix stays whole, as in browsers),
+/// but icu_segmenter 2.4 still gives one.
+fn follows_word_initial_hyphen(text: &str, ix: usize) -> bool {
+    let (Some(head), Some(tail)) = (text.get(..ix), text.get(ix..)) else {
+        return false;
+    };
+    let mut before = head.chars().rev();
+    matches!(before.next(), Some('-' | '\u{2010}'))
+        && before.next().is_none_or(|character| {
+            character.is_whitespace() || matches!(character, '\u{200B}' | '\u{2060}' | '\u{FEFF}')
+        })
+        && tail.chars().next().is_some_and(char::is_alphabetic)
 }
 
 fn trim_truncation_end(text: &str) -> &str {
@@ -1065,6 +1081,33 @@ mod tests {
                 "{text:?}",
             );
         }
+    }
+
+    #[test]
+    fn test_break_indices_keep_a_word_initial_hyphen_with_its_word() {
+        fn segments(text: &str) -> Vec<&str> {
+            let indices = LineWrapper::break_indices(text).collect::<Vec<_>>();
+            indices
+                .windows(2)
+                .map(|pair| &text[pair[0]..pair[1]])
+                .collect()
+        }
+
+        // No break after a hyphen that begins a word when a letter follows.
+        assert_eq!(
+            segments("from rapture and -ous. It"),
+            ["from ", "rapture ", "and ", "-ous. ", "It"]
+        );
+        assert_eq!(segments("-ly is a suffix"), ["-ly ", "is ", "a ", "suffix"]);
+        assert_eq!(segments("and \u{2010}ous"), ["and ", "\u{2010}ous"]);
+        assert_eq!(segments("a\n-ous"), ["a\n", "-ous"]);
+        // A hyphen inside a word still allows a break after it.
+        assert_eq!(
+            segments("reconcile self-despair"),
+            ["reconcile ", "self-", "despair"]
+        );
+        // A hyphen before a digit stays with the number.
+        assert_eq!(segments("and -5 degrees"), ["and ", "-5 ", "degrees"]);
     }
 
     #[test]
