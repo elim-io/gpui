@@ -3153,6 +3153,24 @@ extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
 
         let bounds: NSRect = msg_send![this, bounds];
         let _: () = msg_send![this, addCursorRect: bounds, cursor: cursor];
+
+        // AppKit applies a cursor rect when the pointer enters it: a key window that appears or changes its rect
+        // under a pointer already there (Euler's sheet by its hotkey) kept the arrow until the pointer left and came
+        // back (esteem-apps ELIM-1824), so it is applied here as an entry would
+        let window: *mut AnyObject = msg_send![this, window];
+        if !window.is_null() {
+            let key: Bool = msg_send![window, isKeyWindow];
+            let at: NSPoint = msg_send![window, mouseLocationOutsideOfEventStream];
+            let local: NSPoint =
+                msg_send![this, convertPoint: at, fromView: std::ptr::null_mut::<AnyObject>()];
+            let inside = local.x >= bounds.origin.x
+                && local.y >= bounds.origin.y
+                && local.x < bounds.origin.x + bounds.size.width
+                && local.y < bounds.origin.y + bounds.size.height;
+            if key.as_bool() && inside {
+                let _: () = msg_send![cursor, set];
+            }
+        }
     }
 }
 
