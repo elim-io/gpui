@@ -462,7 +462,10 @@ impl LineLayout {
             let next_x = glyphs.peek().map_or(self.width, |(_, _, x)| *x);
             let width = next_x - last_boundary_x;
 
-            if width > wrap_width && boundary > last_boundary {
+            // a space hangs at the line's end: the line breaks at the next word's first glyph, so a word that fits
+            // but for the space after it stays on its line (a justified Russian line lost such a word and spread
+            // its others, esteem-apps ELIM-1827)
+            if width > wrap_width && boundary > last_boundary && byte != b' ' {
                 // When used line_clamp, we should limit the number of lines.
                 if let Some(max_lines) = max_lines
                     && boundaries.len() >= max_lines.saturating_sub(1)
@@ -1510,6 +1513,27 @@ mod tests {
             }]
         );
         assert!(Arc::ptr_eq(&whole.unwrapped_layout, &line.unwrapped_layout));
+    }
+
+    /// A word that fits but for the space after it stays on its line: "aa bbbbb" is 80 px of 80, the space hangs,
+    /// and the line breaks before "cc" (it broke before "bbbbb" and a justified line spread its rest).
+    #[test]
+    fn a_trailing_space_hangs_at_the_line_end() {
+        let text = "aa bbbbb cc";
+        let line = wrapped_at_80(text, 3);
+        let wraps = line.unwrapped_layout.compute_wrap_boundaries(
+            text,
+            px(80.),
+            None,
+            &mut WrapScratch::default(),
+        );
+        assert_eq!(
+            wraps.as_slice(),
+            &[WrapBoundary {
+                run_ix: 0,
+                glyph_ix: 9
+            }]
+        );
     }
 
     /// A justified line ending in a hyphen keeps the hyphen's room: its last glyph, the hyphen,
