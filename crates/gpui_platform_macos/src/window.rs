@@ -1965,8 +1965,18 @@ impl PlatformWindow for MacWindow {
             if under != own {
                 return false;
             }
-            // `cursor_style` stays the cursor rect's: written here, the window's later turn as the active app's key
-            // window saw no change and kept a stale rect (the arrow, esteem-apps ELIM-1824)
+            // the cursor rect follows: written without rebuilding it, the window kept a stale rect (the arrow) and
+            // the key window's own path saw no change to rebuild it for (esteem-apps ELIM-1824)
+            {
+                let mut lock = self.0.lock();
+                if lock.cursor_style != style {
+                    lock.cursor_style = style;
+                    let _: () = msg_send![
+                        lock.native_window,
+                        invalidateCursorRectsForView: lock.native_view.as_ptr()
+                    ];
+                }
+            }
             if !app_active.as_bool() {
                 sets_cursor_in_background();
             }
