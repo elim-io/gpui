@@ -403,7 +403,7 @@ pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
 
         let window_state = get_window_state(&*active_window);
         let mut window_state = window_state.lock();
-        if window_state.cursor_style != style {
+        if window_state.cursor_style != style || window_state.cursor_rect != style {
             window_state.cursor_style = style;
             let _: () = msg_send![
                 window_state.native_window,
@@ -670,6 +670,9 @@ struct MacWindowState {
     blurred_view: Option<*mut AnyObject>,
     background_appearance: WindowBackgroundAppearance,
     cursor_style: CursorStyle,
+    /// The style the view's cursor rect was last built with (`reset_cursor_rects`): the key window's path rebuilds the
+    /// rect while it differs, whatever wrote `cursor_style` meanwhile (esteem-apps ELIM-1824).
+    cursor_rect: CursorStyle,
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
     renderer: renderer::Renderer,
@@ -1189,6 +1192,7 @@ impl MacWindow {
                     blurred_view: None,
                     background_appearance: WindowBackgroundAppearance::Opaque,
                     cursor_style: CursorStyle::Arrow,
+                    cursor_rect: CursorStyle::Arrow,
                     cursor_visible,
                     frame_source,
                     renderer,
@@ -1965,18 +1969,7 @@ impl PlatformWindow for MacWindow {
             if under != own {
                 return false;
             }
-            // the cursor rect follows: written without rebuilding it, the window kept a stale rect (the arrow) and
-            // the key window's own path saw no change to rebuild it for (esteem-apps ELIM-1824)
-            {
-                let mut lock = self.0.lock();
-                if lock.cursor_style != style {
-                    lock.cursor_style = style;
-                    let _: () = msg_send![
-                        lock.native_window,
-                        invalidateCursorRectsForView: lock.native_view.as_ptr()
-                    ];
-                }
-            }
+            self.0.lock().cursor_style = style;
             if !app_active.as_bool() {
                 sets_cursor_in_background();
             }
@@ -3148,10 +3141,11 @@ extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
 
         let window_state = get_window_state(this);
         let cursor_style = {
-            let lock = window_state.lock();
+            let mut lock = window_state.lock();
             if native_views::native_view_sets_cursor(&lock) {
                 return;
             }
+            lock.cursor_rect = lock.cursor_style;
             lock.cursor_style
         };
 
