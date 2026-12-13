@@ -322,6 +322,11 @@ impl DisplayLinkFrames {
         self.demand.lone.get() && self.demand.active.get()
     }
 
+    /// Whether the window is shown as far as this link knows ([`Self::resume`] since the last [`Self::stop`]).
+    pub fn is_active(&self) -> bool {
+        self.demand.active.get()
+    }
+
     pub fn has_pending_wake(&self) -> bool {
         self.demand.woken.get()
     }
