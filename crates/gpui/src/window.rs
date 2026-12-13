@@ -6595,13 +6595,13 @@ impl Window {
             .active_drag_cursor_style()
             .or_else(|| self.rendered_frame.cursor_style(self))
             .unwrap_or(CursorStyle::Arrow);
-        // Set the cursor if we're the active window; a floating window that
-        // is not key sets its own while it is under the pointer.
+        // Set the cursor if we're the active window; a floating window that is not key, or is key while its app is
+        // not active (a non-activating panel: AppKit applies no cursor rect there), sets its own while it is under
+        // the pointer (esteem-apps ELIM-1824: Euler's sheet showed the arrow over its text).
         if self.is_window_hovered() {
             cx.platform.set_cursor_style(style);
-        } else {
-            self.platform_window.set_cursor_style_unfocused(style);
         }
+        self.platform_window.set_cursor_style_unfocused(style);
     }
 
     /// Dispatch a given keystroke as though the user had typed it.
