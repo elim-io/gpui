@@ -4979,7 +4979,7 @@ impl Window {
     pub fn set_cursor_style(&mut self, style: CursorStyle, hitbox: &Hitbox) {
         self.invalidator.debug_assert_paint();
         if style == CursorStyle::Arrow && f32::from(hitbox.bounds.size.width) > 300. {
-            eprintln!("CURREG {:?} ids={:?}", hitbox.bounds.size, self.element_id_stack);
+            eprintln!("CURREG {:?} ids={:?}", hitbox.bounds.size, self.element_id_stack.ids);
         }
         self.next_frame.cursor_styles.push(CursorStyleRequest {
             hitbox_id: Some(hitbox.id),
