@@ -403,6 +403,7 @@ pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
 
         let window_state = get_window_state(&*active_window);
         let mut window_state = window_state.lock();
+        eprintln!("CUR3 rect asked={style:?} field={:?} rect={:?}", window_state.cursor_style, window_state.cursor_rect);
         if window_state.cursor_style != style || window_state.cursor_rect != style {
             window_state.cursor_style = style;
             let _: () = msg_send![
@@ -3146,6 +3147,7 @@ extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
                 return;
             }
             lock.cursor_rect = lock.cursor_style;
+            eprintln!("CUR3 reset_cursor_rects {:?}", lock.cursor_style);
             lock.cursor_style
         };
 
