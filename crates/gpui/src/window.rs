@@ -6598,9 +6598,11 @@ impl Window {
         // Set the cursor if we're the active window; a floating window that
         // is not key sets its own while it is under the pointer.
         if self.is_window_hovered() {
+            eprintln!("CUR hovered style={style:?} kb={}", self.last_input_was_keyboard());
             cx.platform.set_cursor_style(style);
         } else {
-            self.platform_window.set_cursor_style_unfocused(style);
+            let done = self.platform_window.set_cursor_style_unfocused(style);
+            eprintln!("CUR unfocused style={style:?} done={done} kb={}", self.last_input_was_keyboard());
         }
     }
 
