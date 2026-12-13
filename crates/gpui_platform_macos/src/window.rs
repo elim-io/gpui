@@ -4095,40 +4095,6 @@ fn wake_view_link(
     window_state: &Weak<Mutex<MacWindowState>>,
     executor: &ForegroundExecutor,
 ) {
-    if !view_link.is_active() {
-        // the link stopped while the window was covered (a window ordered in under a full-screen overlay): AppKit's
-        // occlusion notice that starts it again can come seconds late (Enframe's card stood 3.4 s after Capture,
-        // esteem-apps ELIM-1816), so a frame asked for looks at the window itself on the next turn
-        let window_state = window_state.clone();
-        executor
-            .spawn(async move {
-                let Some(window_state) = window_state.upgrade() else {
-                    return;
-                };
-                let frames = {
-                    let mut lock = window_state.lock();
-                    let FrameSource::View(frames) = &lock.frame_source else {
-                        return;
-                    };
-                    let frames = frames.clone();
-                    if frames.is_active()
-                        || !lock
-                            .native_window()
-                            .occlusionState()
-                            .contains(NSWindowOcclusionState::Visible)
-                    {
-                        return;
-                    }
-                    lock.start_display_link();
-                    frames
-                };
-                if frames.wake() == Wake::Lone {
-                    display_link_frame(&window_state);
-                }
-            })
-            .detach();
-        return;
-    }
     if view_link.wake() == Wake::Lone {
         let window_state = window_state.clone();
         executor
