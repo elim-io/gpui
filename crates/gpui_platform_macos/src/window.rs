@@ -410,17 +410,6 @@ pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
                 invalidateCursorRectsForView: window_state.native_view.as_ptr()
             ];
         }
-        drop(window_state);
-        // A non-activating panel can be key while its app is not active, and AppKit applies cursor rects only for
-        // the active app: such a panel's text kept the arrow (Euler's sheet, ELIM-1824). It sets its cursor itself,
-        // as an unfocused floating panel does.
-        let app_active: Bool = msg_send![app, isActive];
-        let panel: Bool = msg_send![active_window, isKindOfClass: class!(NSPanel)];
-        if !app_active.as_bool() && panel.as_bool() {
-            sets_cursor_in_background();
-            let cursor = native_cursor(style);
-            let _: () = msg_send![cursor, set];
-        }
     }
 }
 
@@ -1945,9 +1934,14 @@ impl PlatformWindow for MacWindow {
         // SAFETY: gpui calls this on the main thread; the window lives while
         // `self` does, and every message below is a plain AppKit one.
         unsafe {
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let app_active: Bool = msg_send![app, isActive];
             let window = {
                 let lock = self.0.lock();
-                if lock.native_window().isKeyWindow() {
+                // a key window of the active app has its cursor rects; a non-activating panel can be key while its
+                // app is not active, where AppKit applies no cursor rect, so it sets its own (Euler's sheet showed the
+                // arrow over its text, esteem-apps ELIM-1824)
+                if lock.native_window().isKeyWindow() && app_active.as_bool() {
                     return false;
                 }
                 lock.native_window
@@ -1968,8 +1962,6 @@ impl PlatformWindow for MacWindow {
                 return false;
             }
             self.0.lock().cursor_style = style;
-            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-            let app_active: Bool = msg_send![app, isActive];
             if !app_active.as_bool() {
                 sets_cursor_in_background();
             }
