@@ -1651,10 +1651,22 @@ fn dwm_set_window_composition_attribute(hwnd: HWND, windows_build_number: u32, b
     }
 }
 
-/// Pop-ups are created as overlapped windows, which Windows 11 outlines with its window border.
+/// Pop-ups are created as overlapped windows, which Windows 11 outlines with its window border; Windows 10 and Server
+/// 2022 draw their own 1 px frame around one (a tray panel's transparent window stood outlined, esteem-apps ELIM-1813),
+/// so DWM's non-client rendering is turned off there.
 fn hide_dwm_border(hwnd: HWND, windows_build_number: u32) {
     // DWMWA_BORDER_COLOR is available only on Windows 11 (build 22000) or later
     if windows_build_number < 22000 {
+        let policy = DWMNCRP_DISABLED;
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                &policy as *const _ as *const _,
+                std::mem::size_of_val(&policy) as u32,
+            )
+            .log_err();
+        }
         return;
     }
 
