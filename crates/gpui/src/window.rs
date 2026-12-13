@@ -6598,7 +6598,8 @@ impl Window {
         // Set the cursor if we're the active window; a floating window that
         // is not key sets its own while it is under the pointer.
         if self.is_window_hovered() {
-            eprintln!("CUR hovered style={style:?} kb={}", self.last_input_was_keyboard());
+            let reqs: Vec<String> = self.rendered_frame.cursor_styles.iter().map(|r| format!("{:?}:{}", r.style, r.hitbox_id.map(|h| if h.is_hovered_ignoring_last_input(self) { "H" } else { "-" }).unwrap_or("G"))).collect();
+            eprintln!("CUR hovered style={style:?} kb={} hits={} pos={:?} reqs={reqs:?}", self.last_input_was_keyboard(), self.mouse_hit_test.hover_hitbox_count, self.mouse_position);
             cx.platform.set_cursor_style(style);
         } else {
             let done = self.platform_window.set_cursor_style_unfocused(style);
