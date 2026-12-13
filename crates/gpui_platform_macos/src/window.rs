@@ -1965,7 +1965,8 @@ impl PlatformWindow for MacWindow {
             if under != own {
                 return false;
             }
-            self.0.lock().cursor_style = style;
+            // `cursor_style` stays the cursor rect's: written here, the window's later turn as the active app's key
+            // window saw no change and kept a stale rect (the arrow, esteem-apps ELIM-1824)
             if !app_active.as_bool() {
                 sets_cursor_in_background();
             }
