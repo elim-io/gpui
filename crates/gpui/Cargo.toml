@@ -16,6 +16,8 @@ categories = ["gui"]
 workspace = true
 
 [features]
+# Window::render_to_image outside tests: a window's last frame read back as a picture (esteem-apps' Echo pill).
+render-image = []
 default = ["font-kit", "wayland", "x11", "windows-manifest"]
 test-support = [
     "bench_metrics?/test-support",
